@@ -775,7 +775,7 @@ class GtpuAdapter(ProtocolAdapter):
                 teid_base=_as_int(kwargs.get('pfcp_teid_base'), 0x10000001),
                 cp_seid_base=_as_int(kwargs.get('pfcp_cp_seid_base'), 0xF1000001),
                 ue_ip=self._ue_ip,
-                sdf=kwargs.get('pfcp_sdf', 'permit out ip from any to assigned'),
+                sdf=kwargs.get('pfcp_sdf') or 'permit out ip from any to assigned',
                 timeout=float(kwargs.get('pfcp_timeout', 5.0)),
                 free5gc_ul_ohr=(kwargs.get('core') == 'free5gc'),
             )

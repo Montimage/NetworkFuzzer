@@ -1313,10 +1313,17 @@ class GenericFuzzEnv(gym.Env):
                 # Bind to a fixed local port so all packets from this fuzzer
                 # appear as the same UDP peer — prevents PFCP/GTP-U node pool
                 # exhaustion when the target tracks peers by (IP, port).
+                # Honour udp_local_addr when the adapter supplies one (e.g. PFCP
+                # announces a CP F-SEID/Node ID address): on a single-host core
+                # the real SMF/UPF already own 0.0.0.0:8805, so binding ('',8805)
+                # fails with EADDRINUSE. Binding the adapter's own loopback IP
+                # avoids the collision and makes the source match the announced
+                # Node ID. Empty/None → bind all interfaces (prior behaviour).
+                local_addr = conn_params.get('udp_local_addr') or ''
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if hasattr(socket, 'SO_REUSEPORT'):
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                sock.bind(('', local_port))
+                sock.bind((local_addr, local_port))
             return sock
         elif sock_type == 'sctp':
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, _IPPROTO_SCTP)
