@@ -813,7 +813,7 @@ class GtpuAdapter(ProtocolAdapter):
             ssh_host = kwargs.get('kernel_ssh_host')
             if not ssh_host:
                 raise ValueError('Kernel observability requires kernel_ssh_host')
-            from fuzzer.rl.dmesg_monitor import DmesgMonitor
+            from fuzzer.rl.protocols.gtpu.dmesg_monitor import DmesgMonitor
             self._dmesg_monitor = DmesgMonitor(
                 worker_host=ssh_host,
                 worker_user=kwargs.get('kernel_ssh_user') or 'vagrant',

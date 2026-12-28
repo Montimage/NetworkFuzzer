@@ -211,3 +211,10 @@ cython_debug/
 
 # 3GPP OpenAPI specs (fetched by scripts/fetch_specs.sh)
 fuzzer/rl/protocols/sbi/openapi_specs/
+
+# Generated RL/model output (keep tracked source under fuzzer/models/ and data JSON/CSV)
+fuzzer/data/models/
+fuzzer/data/pcap_output/
+fuzzer/data/training_data/
+fuzzer/logs/
+venv/

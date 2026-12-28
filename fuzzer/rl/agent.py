@@ -79,14 +79,32 @@ class ProgressCallback:
         self.total_timesteps = total_timesteps
         self.hangs = 0
         self.crashes = 0
+        self.unique_crashes = 0
         self.last_log = 0
         self.num_timesteps = 0
         self.start_time = time.monotonic()
 
     def __call__(self, locals_, globals_):
         """Called after each step."""
-        # Count hangs and crashes from info
-        if 'infos' in locals_:
+        model_obj = locals_.get('self', None)
+
+        # SB3 PPO: num_timesteps is usually a model attribute, not always a local var.
+        if model_obj is not None and hasattr(model_obj, 'num_timesteps'):
+            self.num_timesteps = model_obj.num_timesteps
+        else:
+            self.num_timesteps = locals_.get('num_timesteps', self.num_timesteps)
+
+        # Authoritative crash/hang counts come from the env counters — the SAME
+        # ones the final summary prints — read through the VecEnv. Counting
+        # info['unique_crash'] here did not work: that key is set on the step
+        # info inside the env but does NOT survive SB3's VecEnv info propagation,
+        # so the progress line always showed 0 while env.counters['crashes']
+        # reached 51. We fall back to info-based counting only if the env is
+        # unreachable for some reason.
+        stats = self._read_env_stats(model_obj)
+        if stats is not None:
+            self.crashes, self.hangs, self.unique_crashes = stats
+        elif 'infos' in locals_:
             for info in locals_['infos']:
                 if isinstance(info, dict):
                     if info.get('hang'):
@@ -94,21 +112,35 @@ class ProgressCallback:
                     if info.get('crash'):
                         self.crashes += 1
 
-        # SB3 PPO: num_timesteps is a model instance attribute, not a local var.
-        # Read it via self.model if available (BaseCallback sets self.model).
-        model_obj = locals_.get('self', None)
-        if model_obj is not None and hasattr(model_obj, 'num_timesteps'):
-            self.num_timesteps = model_obj.num_timesteps
-        else:
-            self.num_timesteps = locals_.get('num_timesteps', self.num_timesteps)
         if self.num_timesteps - self.last_log >= self.log_interval:
             progress = self.num_timesteps / self.total_timesteps * 100
             logger.info(f"Progress: {self.num_timesteps}/{self.total_timesteps} ({progress:.1f}%) | "
-                       f"total_timesteps {self.num_timesteps} | "
-                       f"Hangs: {self.hangs} | Crashes: {self.crashes}")
+                       f"Hangs: {self.hangs} | Crashes: {self.crashes} (unique: {self.unique_crashes})")
             self.last_log = self.num_timesteps
 
         return True
+
+    @staticmethod
+    def _read_env_stats(model_obj):
+        """Read crash/hang counters straight from the underlying GenericFuzzEnv
+        via the VecEnv (get_attr traverses Monitor/VecEnv wrappers), so the
+        progress line matches the authoritative env.counters. Returns
+        (crashes, hangs, unique_crashes) or None if the env is unreachable."""
+        if model_obj is None:
+            return None
+        try:
+            venv = model_obj.get_env()
+            counters = venv.get_attr('counters')[0]
+            crashes = int(counters.get('crashes', 0))
+            hangs = int(counters.get('hangs', 0))
+            try:
+                sigs = venv.get_attr('_crash_signatures')[0]
+                unique = len(sigs) if sigs else 0
+            except Exception:
+                unique = 0
+            return crashes, hangs, unique
+        except Exception:
+            return None
 
     @property
     def elapsed_seconds(self):
@@ -145,8 +177,7 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
 
     interrupted = False
     try:
-        model.learn(total_timesteps=total_timesteps, log_interval=log_interval,
-                    callback=callback, reset_num_timesteps=not getattr(model, '_loaded', False))
+        model.learn(total_timesteps=total_timesteps, log_interval=log_interval, callback=callback, reset_num_timesteps=not getattr(model, '_loaded', False))
     except KeyboardInterrupt:
         import signal as _signal
         _signal.signal(_signal.SIGINT, _signal.SIG_IGN)   # block further Ctrl+C during cleanup
@@ -155,7 +186,12 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
                     f"({callback.elapsed_seconds:.1f}s)")
 
     # Always save model
-    logger.info(f"Hangs: {callback.hangs}, Crashes: {callback.crashes}")
+    try:
+        _c = model.get_env().get_attr('counters')[0]
+        _final_hangs, _final_crashes = int(_c.get('hangs', 0)), int(_c.get('crashes', 0))
+    except Exception:
+        _final_hangs, _final_crashes = callback.hangs, callback.crashes
+    logger.info(f"Hangs: {_final_hangs}, Crashes: {_final_crashes}")
     model.save(model_path)
     logger.info(f"Model saved to {model_path}")
 
@@ -175,9 +211,9 @@ def load_agent(model_path, env, algorithm="DQN"):
         model = PPO.load(model_path, env=env)
     else:
         raise ValueError(f"Unknown algorithm: {algorithm}")
-    model._loaded = True  # tells train_agent to keep the timestep counter
-    return model
 
+    model._loaded = True
+    return model
 
 def run_agent(model, env, n_episodes=10):
     """
