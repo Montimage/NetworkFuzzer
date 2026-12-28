@@ -31,19 +31,23 @@ Node message (S=0, no SEID):
   [0x20][msg_type][len_hi][len_lo][seq_b2][seq_b1][seq_b0][spare=0x00][IEs...]
 
 Session message (S=1, SEID present):
-  [0x24][msg_type][len_hi][len_lo][seid_8B][seq_b2][seq_b1][seq_b0][spare=0x00][IEs...]
+  [0x21][msg_type][len_hi][len_lo][seid_8B][seq_b2][seq_b1][seq_b0][spare=0x00][IEs...]
 
 IE:
   [type_hi][type_lo][len_hi][len_lo][value...]
 """
 
+import glob
 import ipaddress
 import logging
+import os
 import random
 import socket
 import struct
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+from fuzzer.rl.monitor import NfMonitor
 
 from fuzzer.rl.base.protocol_adapter import (
     FieldDefinition,
@@ -59,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 # ── PFCP header constants ────────────────────────────────────────────────────
 _HDR_NODE    = 0x20   # Version=1, FO=0, MP=0, S=0 (node messages, no SEID)
-_HDR_SESSION = 0x24   # Version=1, S=1 (session messages, SEID present)
+_HDR_SESSION = 0x21   # Version=1, S=1 (session messages, SEID present) — S is bit 1 per TS 29.244 §7.2.2
 
 # ── PFCP message types (3GPP TS 29.244 Table 7.2.2-1) ───────────────────────
 _MSG_HEARTBEAT_REQ  = 1
@@ -92,6 +96,11 @@ _IE_NODE_ID            = 60
 _IE_RECOVERY_TS        = 96
 _IE_FAR_ID             = 108
 
+# ── Additional PFCP IEs for guided PFCP fuzzing ─────────────────────────────
+_IE_SDF_FILTER              = 23
+_IE_OUTER_HEADER_CREATION   = 84
+
+
 # ── Source/Destination Interface values ─────────────────────────────────────
 _IFACE_ACCESS = 0
 _IFACE_CORE   = 1
@@ -107,6 +116,16 @@ _FUZZ_SMF_SEID = 0xF0000001
 def _ie(ie_type: int, value: bytes) -> bytes:
     """Encode a PFCP IE: 2-byte type + 2-byte length + value."""
     return struct.pack('>HH', ie_type, min(len(value), 0xFFFF)) + value
+
+
+def _ie_declared(ie_type: int, declared_len: int, value: bytes) -> bytes:
+    """Encode an IE while controlling the declared length explicitly.
+
+    This is useful for grammar-aware fuzzing of TLV length fields. The value
+    bytes are still appended as provided, so declared_len may be shorter, equal
+    to, or longer than the actual value length.
+    """
+    return struct.pack('>HH', ie_type, declared_len & 0xFFFF) + value
 
 
 def _ie_node_id(ip: str) -> bytes:
@@ -132,10 +151,25 @@ def _ie_node_id_truncated() -> bytes:
     return struct.pack('>HH', _IE_NODE_ID, 5) + b'\x00\x7f'
 
 
+# Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
+_NTP_UNIX_OFFSET = 2208988800
+
+# PFCP Recovery Time Stamp = the instant this fuzzer (acting as SMF) STARTED,
+# per TS 23.007 — NOT the instant a message is sent. It MUST stay constant for
+# the life of the process: the UPF stores the peer's recovery timestamp and
+# reads ANY increase as "peer restarted", tearing down the association and its
+# sessions. Frozen once here, shared by every builder, so normal traffic never
+# looks like a restart.
+_PFCP_RECOVERY_NTP = (int(time.time()) + _NTP_UNIX_OFFSET) & 0xFFFFFFFF
+
+
+def _recovery_ts_value(offset: int = 0) -> int:
+    return (_PFCP_RECOVERY_NTP + offset) & 0xFFFFFFFF
+
+
 def _ie_recovery_ts(offset: int = 0) -> bytes:
-    """Recovery Time Stamp IE (type 96): 4-byte NTP timestamp."""
-    ntp_ts = int(time.time()) + 2208988800 + offset
-    return _ie(_IE_RECOVERY_TS, struct.pack('>I', ntp_ts & 0xFFFFFFFF))
+    """Recovery Time Stamp IE (type 96): 4-byte NTP timestamp, frozen at start."""
+    return _ie(_IE_RECOVERY_TS, struct.pack('>I', _recovery_ts_value(offset)))
 
 
 def _ie_f_seid(seid: int, ip: str) -> bytes:
@@ -162,9 +196,19 @@ def _ie_source_iface(iface: int = _IFACE_ACCESS) -> bytes:
     return _ie(_IE_SOURCE_INTERFACE, bytes([iface & 0x0F]))
 
 
-def _ie_apply_action(action: int = 0x02) -> bytes:
-    """Apply Action IE. 0x02=DROP, 0x04=FORW, 0x08=BUFF."""
-    return _ie(_IE_APPLY_ACTION, bytes([action]))
+# Apply Action flags — open5GS encodes this IE as a 2-octet UINT16
+# (ogs_pfcp_tlv_desc_apply_action = OGS_TLV_UINT16, length 2). The flags sit in
+# the high octet, so DROP=(1<<8), FORW=(1<<9)... (TS 29.244 §8.2.26 octet 5).
+_PFCP_APPLY_ACTION_DROP = 0x0100
+_PFCP_APPLY_ACTION_FORW = 0x0200
+_PFCP_APPLY_ACTION_BUFF = 0x0400
+_PFCP_APPLY_ACTION_NOCP = 0x0800
+
+
+def _ie_apply_action(action: int = _PFCP_APPLY_ACTION_FORW) -> bytes:
+    """Apply Action IE as a 2-octet UINT16 (open5GS-compatible).
+    DROP=0x0100, FORW=0x0200, BUFF=0x0400, NOCP=0x0800."""
+    return _ie(_IE_APPLY_ACTION, struct.pack('>H', action & 0xFFFF))
 
 
 def _ie_cause(cause: int = 1) -> bytes:
@@ -193,12 +237,129 @@ def _create_pdr(pdr_id: int, far_id: int,
     )
 
 
-def _create_far(far_id: int, action: int = 0x02) -> bytes:
+def _create_far(far_id: int, action: int = _PFCP_APPLY_ACTION_FORW) -> bytes:
     return _grouped_ie(
         _IE_CREATE_FAR,
         _ie_far_id(far_id),
         _ie_apply_action(action),
     )
+
+
+# ── Guided PFCP IE helpers ─────────────────────────────────────────────────
+
+def _ie_recovery_ts_with_length(declared_len: int = 4) -> bytes:
+    """Recovery Time Stamp with a fuzzed declared length (#4568 family).
+
+    The VALUE is the SAME frozen process-start NTP timestamp as every other
+    builder (correct era), so fuzzing the *length* never shifts the timestamp
+    and never makes the UPF see a restart as a side effect. Only the declared
+    length is fuzzed here.
+    """
+    raw = struct.pack('>I', _recovery_ts_value())
+    actual = raw[:max(0, min(declared_len, len(raw)))]
+    return _ie_declared(_IE_RECOVERY_TS, declared_len, actual)
+
+
+def _ie_outer_header_creation(description: int = 0x0100,
+                              declared_len: int = 8) -> bytes:
+    """Outer Header Creation with fuzzed length/description.
+
+    Length 0 is the known #4423 calibration value. Other lengths let the RL
+    agent explore the same sensitive IE without being forced to replay the PoC.
+    """
+    if declared_len <= 0:
+        value = b''
+    elif declared_len == 1:
+        value = struct.pack('>H', description & 0xFFFF)[:1]
+    else:
+        # Description(2) + optional TEID(4) + optional IPv4(4). Truncate/pad to
+        # the requested declared length so most actions remain self-consistent.
+        base = (struct.pack('>H', description & 0xFFFF)
+                + struct.pack('>I', 0x01020304)
+                + ipaddress.IPv4Address('127.0.0.7').packed)
+        actual_len = max(0, min(declared_len, len(base)))
+        value = base[:actual_len]
+    return _ie_declared(_IE_OUTER_HEADER_CREATION, declared_len, value)
+
+
+def _ie_sdf_filter(flow_variant: str = 'valid',
+                   declared_flow_len: Optional[int] = None) -> bytes:
+    """SDF Filter with fuzzed flow-description content and internal length.
+
+    Format: flags(1) + spare2(1) + flow_description_len(2) + flow_description.
+    The FD flag is set so Open5GS reaches the SDF flow-description parser.
+    """
+    variants = {
+        'valid': b'permit out ip from any to assigned',
+        'empty': b'',
+        'spaces': b'   ',
+        'nul': b'\x00',
+        'short': b'p',
+        'invalid_keyword': b'garbage',
+        'long_tokens': b'permit out ip from any to assigned ' + b' '.join([b'tok'] * 80),
+        'oversized': b'permit out ip from any to assigned ' + b'A' * 2048,
+    }
+    desc = variants.get(str(flow_variant), variants['valid'])
+    if declared_flow_len is None:
+        declared_flow_len = len(desc)
+    value = b'\x01' + b'\x00' + struct.pack('>H', declared_flow_len & 0xFFFF) + desc
+    return _ie(_IE_SDF_FILTER, value)
+
+
+def _pdi_ie_with_sdf_filter(flow_variant: str = 'valid',
+                            declared_flow_len: Optional[int] = None,
+                            source_iface: int = _IFACE_ACCESS) -> bytes:
+    return _grouped_ie(
+        _IE_PDI,
+        _ie_source_iface(source_iface),
+        _ie_sdf_filter(flow_variant, declared_flow_len),
+    )
+
+
+def _create_pdr_with_sdf_filter(pdr_id: int, far_id: int,
+                                flow_variant: str = 'valid',
+                                declared_flow_len: Optional[int] = None) -> bytes:
+    return _grouped_ie(
+        _IE_CREATE_PDR,
+        _ie_pdr_id(pdr_id),
+        _ie_precedence(100),
+        _pdi_ie_with_sdf_filter(flow_variant, declared_flow_len),
+        _ie_far_id(far_id),
+    )
+
+
+def _create_far_with_outer_header_creation(far_id: int = 1,
+                                           action: int = _PFCP_APPLY_ACTION_FORW,
+                                           ohc_description: int = 0x0100,
+                                           ohc_length: int = 8) -> bytes:
+    return _grouped_ie(
+        _IE_CREATE_FAR,
+        _ie_far_id(far_id),
+        _ie_apply_action(action),
+        _grouped_ie(
+            _IE_FORWARDING_PARAMS,
+            _ie_outer_header_creation(ohc_description, ohc_length),
+        ),
+    )
+
+
+def _create_pdr_far_consistency(mode: str = 'valid',
+                                action: int = _PFCP_APPLY_ACTION_FORW) -> Tuple[bytes, bytes]:
+    """Build PDR/FAR combinations for consistency fuzzing."""
+    if mode == 'missing_far':
+        return _create_pdr(1, 1), b''
+    if mode == 'far_id_mismatch':
+        return _create_pdr(1, 99), _create_far(1, action)
+    if mode == 'zero_ids':
+        return _create_pdr(0, 0), _create_far(0, action)
+    if mode == 'max_ids':
+        return _create_pdr(0xFFFF, 0xFFFFFFFF), _create_far(0xFFFFFFFF, action)
+    if mode == 'duplicate_pdr':
+        pdr = _create_pdr(1, 1) + _create_pdr(1, 1)
+        return pdr, _create_far(1, action)
+    if mode == 'duplicate_far':
+        return _create_pdr(1, 1), _create_far(1, action) + _create_far(1, action)
+    return _create_pdr(1, 1), _create_far(1, action)
 
 
 # ── Header builders ──────────────────────────────────────────────────────────
@@ -274,15 +435,17 @@ def _assoc_release_req(smf_ip: str, seq: int = 3) -> bytes:
     return _node_hdr(_MSG_ASSOC_RELEASE_REQ, body, seq)
 
 
-def _session_estab_req(smf_ip: str, local_seid: int, seq: int = 1) -> bytes:
+def _session_estab_req(smf_ip: str, local_seid: int, seq: int = 1,
+                       action: int = _PFCP_APPLY_ACTION_FORW) -> bytes:
     """Minimal valid PFCP Session Establishment Request.
     SEID=0 in the header (new session; UPF assigns the C-SEID).
+    'action' feeds the Create FAR Apply Action, so far_action fuzzing is effective.
     """
     body = (
         _ie_node_id(smf_ip)
         + _ie_f_seid(local_seid, smf_ip)
         + _create_pdr(pdr_id=1, far_id=1, source_iface=_IFACE_ACCESS)
-        + _create_far(far_id=1, action=0x04)   # FORW
+        + _create_far(far_id=1, action=action)
     )
     return _session_hdr(_MSG_SESSION_ESTAB_REQ, 0, body, seq)
 
@@ -349,6 +512,23 @@ def _session_mod_req(smf_ip: str, remote_seid: int, seq: int = 2) -> bytes:
     return _session_hdr(_MSG_SESSION_MOD_REQ, remote_seid, body, seq)
 
 
+def _free5gc_session_mod_sdf_filter(remote_seid: int,
+                                    declared_flow_len: int = 34,
+                                    seq: int = 2) -> bytes:
+    """free5GC #746 family: malformed SDF in a Session Modification.
+
+    Add a *new* PDR/FAR pair (ID 2) so that a valid preceding establishment
+    with PDR/FAR ID 1 does not make this a duplicate-rule request.  A one-byte
+    Flow Description claims `declared_flow_len` bytes, exercising the bounds
+    check in the SDF parser.  A REAL remote UPF SEID is necessary to reach
+    the handler; the generic environment currently prebuilds whole sequences.
+    """
+    body = (_create_pdr_with_sdf_filter(2, 2, flow_variant='nul',
+                                        declared_flow_len=declared_flow_len)
+            + _create_far(2))
+    return _session_hdr(_MSG_SESSION_MOD_REQ, remote_seid, body, seq)
+
+
 def _session_mod_unknown_seid(smf_ip: str, seq: int = 2) -> bytes:
     """Session Modification with a SEID the UPF never issued."""
     body = _ie_f_seid(_FUZZ_SMF_SEID, smf_ip)
@@ -368,6 +548,16 @@ def _session_del_unknown_seid(seq: int = 3) -> bytes:
 def _session_del_zero_seid(seq: int = 3) -> bytes:
     """Session Deletion with SEID=0 (invalid for deletion)."""
     return _session_hdr(_MSG_SESSION_DEL_REQ, 0, b'', seq)
+
+
+def _session_del_fields(seid: int, seq: int = 3) -> bytes:
+    """Session Deletion carrying the SEID straight from the fuzzed field.
+
+    Unlike 'session_del' (which prefers the established _remote_seid), this
+    builder puts the mutated SEID directly in the header, so the RL agent can
+    actually explore invalid / out-of-domain SEIDs against a live session.
+    """
+    return _session_hdr(_MSG_SESSION_DEL_REQ, seid, b'', seq)
 
 
 def _node_report_req(smf_ip: str, seq: int = 1) -> bytes:
@@ -424,6 +614,94 @@ def _session_estab_bad_cause(smf_ip: str, local_seid: int, seq: int = 1) -> byte
     return _session_hdr(_MSG_SESSION_ESTAB_REQ, 0, body, seq)
 
 
+def _heartbeat_short_integer_ie(ie_length: int = 1, seq: int = 1) -> bytes:
+    """Guided #4568 family: Recovery Time Stamp IE with fuzzed length."""
+    return _node_hdr(_MSG_HEARTBEAT_REQ, _ie_recovery_ts_with_length(ie_length), seq)
+
+
+def _free5gc_heartbeat_sequence_overflow(extra_bytes: int = 3,
+                                        seq: int = 1) -> bytes:
+    """free5GC #496 family: malformed bytes at the 24-bit sequence boundary.
+
+    PFCP sequence numbers are exactly 3 octets. Insert extra 0xff octets
+    immediately after them, leaving the normal spare octet and IE afterward.
+    Update the outer length to the real datagram size so only the *internal*
+    header/IE interpretation is malformed.  This deliberately does NOT claim
+    an ordinary PFCP sequence number can be larger than 24 bits.
+    """
+    n = max(1, min(int(extra_bytes), 8))
+    raw = _heartbeat_req(seq)
+    packet = raw[:7] + b'\xff' * n + raw[7:]
+    return packet[:2] + struct.pack('>H', len(packet) - 4) + packet[4:]
+
+
+def _session_estab_outer_header_creation_fields(smf_ip: str, local_seid: int,
+                                                ohc_length: int = 8,
+                                                ohc_description: int = 0x0100,
+                                                action: int = _PFCP_APPLY_ACTION_FORW,
+                                                seq: int = 1) -> bytes:
+    """Guided OHC mutation: FAR/ForwardingParameters/OuterHeaderCreation fields."""
+    body = (
+        _ie_node_id(smf_ip)
+        + _ie_f_seid(local_seid, smf_ip)
+        + _create_pdr(pdr_id=1, far_id=1, source_iface=_IFACE_ACCESS)
+        + _create_far_with_outer_header_creation(
+            far_id=1,
+            action=action,
+            ohc_description=ohc_description,
+            ohc_length=ohc_length,
+        )
+    )
+    return _session_hdr(_MSG_SESSION_ESTAB_REQ, 0, body, seq)
+
+
+def _session_estab_ohc_zero_len(smf_ip: str, local_seid: int,
+                                seq: int = 1) -> bytes:
+    """Exact calibration for Open5GS #4423."""
+    return _session_estab_outer_header_creation_fields(
+        smf_ip, local_seid, ohc_length=0, ohc_description=0x0000,
+        action=_PFCP_APPLY_ACTION_FORW, seq=seq)
+
+
+def _session_estab_sdf_filter_fields(smf_ip: str, local_seid: int,
+                                      flow_variant: str = 'valid',
+                                      declared_flow_len: Optional[int] = None,
+                                      action: int = _PFCP_APPLY_ACTION_FORW,
+                                      seq: int = 1) -> bytes:
+    """Guided SDF Filter mutation: flow-description content and length."""
+    body = (
+        _ie_node_id(smf_ip)
+        + _ie_f_seid(local_seid, smf_ip)
+        + _create_pdr_with_sdf_filter(
+            pdr_id=1,
+            far_id=1,
+            flow_variant=flow_variant,
+            declared_flow_len=declared_flow_len,
+        )
+        + _create_far(far_id=1, action=action)
+    )
+    return _session_hdr(_MSG_SESSION_ESTAB_REQ, 0, body, seq)
+
+
+def _free5gc_session_estab_sdf_filter(smf_ip: str, local_seid: int,
+                                      declared_flow_len: int = 34,
+                                      seq: int = 1) -> bytes:
+    """free5GC #1245: one-byte SDF data with a fuzzable declared length."""
+    return _session_estab_sdf_filter_fields(
+        smf_ip, local_seid, flow_variant='nul',
+        declared_flow_len=declared_flow_len, seq=seq)
+
+
+def _session_estab_pdr_far_consistency(smf_ip: str, local_seid: int,
+                                        consistency_mode: str = 'valid',
+                                        action: int = _PFCP_APPLY_ACTION_FORW,
+                                        seq: int = 1) -> bytes:
+    """Guided rule-consistency mutation: PDR/FAR IDs, missing FAR, duplicates."""
+    pdr_part, far_part = _create_pdr_far_consistency(consistency_mode, action)
+    body = _ie_node_id(smf_ip) + _ie_f_seid(local_seid, smf_ip) + pdr_part + far_part
+    return _session_hdr(_MSG_SESSION_ESTAB_REQ, 0, body, seq)
+
+
 def _session_flood(smf_ip: str, local_seid: int, count: int = 10) -> List[bytes]:
     """Return 'count' Session Establishment Requests with distinct SEIDs."""
     msgs = []
@@ -440,6 +718,13 @@ _RESP_TYPES = [
     'session_del_resp', 'node_report_resp', 'error_resp', 'truncated',
     'unknown_resp', 'crash',
 ]
+
+# New message builders are visible only when --core free5gc is selected.
+_FREE5GC_CRASH_MSG_TYPES = (
+    'free5gc_session_estab_sdf_filter',
+    'free5gc_session_mod_sdf_filter',
+    'free5gc_heartbeat_sequence_overflow',
+)
 
 _MSG_TYPES_LIST = [
     'heartbeat',
@@ -460,11 +745,17 @@ _MSG_TYPES_LIST = [
     'session_estab_no_seid_flag',
     'session_estab_max_seid',
     'session_estab_bad_cause',
+    'heartbeat_short_integer_ie',
+    'session_estab_outer_header_creation_fields',
+    'session_estab_ohc_zero_len',
+    'session_estab_sdf_filter_fields',
+    'session_estab_pdr_far_consistency',
     'session_mod',
     'session_mod_unknown_seid',
     'session_del',
     'session_del_unknown_seid',
     'session_del_zero_seid',
+    'session_del_fields',
     'node_report',
     'empty_body_assoc',
     'empty_body_session',
@@ -478,11 +769,64 @@ class PfcpAdapter(ProtocolAdapter):
     """PFCP/N4 fuzzer targeting open5GS UPF and free5GC go-upf on UDP 8805."""
 
     def __init__(self, smf_ip: str = '127.0.0.1', **kwargs):
-        self._smf_ip = smf_ip
+        # Fake-SMF identity (Node ID / F-SEID CP address).  This is the fuzzer's
+        # OWN address as a PFCP peer, NOT the UPF's.  When an explicit cp_ip is
+        # given it is LOCKED: check_health must not overwrite it with target_host
+        # (the UPF's N4 address), or the fuzzer announces the UPF's own address
+        # as its Node ID/F-SEID — harmless on a 127.0.0.x localhost run, wrong on
+        # a testbed with distinct N4 addresses.
+        core = str(kwargs.get('core', 'open5gs')).lower()
+        self._core = core
+        cp_ip = kwargs.get('cp_ip')
+        # This is our CP address, not the target UPF address.  It is also
+        # where our UDP socket listens; never overwrite it in check_health().
+        self._smf_ip = cp_ip or smf_ip
+        self._cp_ip_locked: bool = cp_ip is not None
+        # Open5GS sends Session Deletion Responses to the CP's PFCP well-known
+        # port (8805).  free5GC's go-upf replies to the request source (8806).
+        # Select automatically from --core (forwarded by train_protocol.py).
+        self.LOCAL_PFCP_PORT = 8805 if core == 'open5gs' else 8806
         self._remote_seid: int = 0          # UPF-assigned SEID (from estab response)
         self._local_seid: int = _FUZZ_SMF_SEID
         self._seq: int = 1
         self._assoc_done: bool = False
+        self._crash_this_step: bool = False   # set by compute_reward, read by the env
+        self._warned_empty_log: bool = False
+
+        # UPF process/log monitor — PFCP targets the UPF, so crash detection must
+        # watch the UPF process + log, NOT UDP reachability (silence != crash).
+        # NfMonitor only accepts protocol 'ngap'|'sbi'; we pass 'sbi' — depth
+        # patterns won't be PFCP-specific but is_alive/detect_crash/anomaly_score
+        # work regardless (they key off process liveness and log severity).
+        runtime = kwargs.get('runtime', 'local')
+        kubeconfig = kwargs.get('kubeconfig')
+        k8s_namespace = kwargs.get('k8s_namespace')
+        bin_dir = kwargs.get('bin_dir')
+        go_cover_dir = kwargs.get('go_cover_dir')
+        log_path = kwargs.get('nf_log')
+        if not log_path and runtime != 'k8s':
+            log_path = self._resolve_upf_log(core)
+        self._monitor = NfMonitor(
+            core=core,
+            primary_nf='UPF',
+            protocol='sbi',
+            log_path=log_path,
+            bin_dir=bin_dir,
+            go_cover_dir=go_cover_dir,
+            runtime=runtime,
+            kubeconfig=kubeconfig,
+            k8s_namespace=k8s_namespace,
+        )
+
+    @staticmethod
+    def _resolve_upf_log(core: str) -> str:
+        """Locate the UPF log: most recently modified /tmp/open5gs-*-logs/*upf*.log."""
+        if core == 'open5gs':
+            candidates = glob.glob('/tmp/open5gs-*-logs/*upf*.log')
+            if candidates:
+                return max(candidates, key=os.path.getmtime)
+            return '/tmp/open5gs-v2.7.7-logs/upf.log'
+        return '/tmp/free5gc-logs/upf.log'
 
     # ── Properties ────────────────────────────────────────────────────────────
 
@@ -494,15 +838,11 @@ class PfcpAdapter(ProtocolAdapter):
     def default_port(self) -> int:
         return 8805
 
-    # Fixed local UDP port so all fuzzer packets appear as one PFCP peer.
-    # open5GS UPF tracks nodes by (IP, port); a new ephemeral port per episode
-    # exhausts the node pool (ogs_pool_alloc fails) within seconds.
-    # Port 8806 is adjacent to the standard PFCP port 8805 and is not
-    # assigned by IANA, making it safe to bind on the fuzzer host.
-    LOCAL_PFCP_PORT = 8806
-
+    # Use one stable, core-specific local UDP port across episodes.
+    # LOCAL_PFCP_PORT is set per instance in __init__ according to --core.
     def get_connection_params(self) -> Dict[str, Any]:
         return {'socket_type': 'udp', 'use_ssl': False,
+                'udp_local_addr': self._smf_ip,
                 'udp_local_port': self.LOCAL_PFCP_PORT}
 
     # ── Episode management ────────────────────────────────────────────────────
@@ -512,6 +852,18 @@ class PfcpAdapter(ProtocolAdapter):
         self._local_seid = _FUZZ_SMF_SEID + random.randint(0, 0xFFFF)
         self._seq = random.randint(1, 0xFFFF)
         self._assoc_done = False
+        self._crash_this_step = False
+        self._monitor.reset_episode()
+
+    def pre_request_snapshot(self) -> int:
+        """Snapshot UPF log position before a request so compute_reward scores
+        only the lines produced by THIS request (no cross-request lag)."""
+        pos = self._monitor.snapshot_log_position()
+        if pos == 0 and not self._warned_empty_log:
+            self._warned_empty_log = True
+            logger.warning("UPF log snapshot is 0 — verify the log path resolves to "
+                           "a live UPF log; crash/anomaly reward depends on it.")
+        return pos
 
     def _next_seq(self) -> int:
         seq = self._seq
@@ -521,7 +873,7 @@ class PfcpAdapter(ProtocolAdapter):
     # ── Semantic fields ───────────────────────────────────────────────────────
 
     def get_semantic_fields(self) -> List[FieldDefinition]:
-        return [
+        fields = [
             FieldDefinition(
                 name='node_id_len_extra',
                 offset=None,
@@ -543,11 +895,68 @@ class PfcpAdapter(ProtocolAdapter):
             FieldDefinition(
                 name='far_action',
                 offset=None,
-                size=1,
-                encoding='uint8',
-                valid_values=[0x02, 0x04, 0x08],
-                boundary_values=[0x00, 0xFF, 0x7F, 0x01],
-                description='Apply Action IE value: 0x02=DROP, 0x04=FORW, 0x08=BUFF',
+                size=2,
+                encoding='uint16_be',
+                valid_values=[_PFCP_APPLY_ACTION_FORW, _PFCP_APPLY_ACTION_DROP,
+                              _PFCP_APPLY_ACTION_BUFF, _PFCP_APPLY_ACTION_NOCP],
+                boundary_values=[0x0000, 0xFFFF, 0x0001, 0x00FF, 0xFF00],
+                description='Apply Action IE — open5GS UINT16 (2 octets): '
+                            'DROP=0x0100, FORW=0x0200, BUFF=0x0400, NOCP=0x0800',
+            ),
+            FieldDefinition(
+                name='ohc_length',
+                offset=None,
+                size=2,
+                encoding='uint16_be',
+                valid_values=[4, 8, 10],
+                boundary_values=[0, 1, 2, 3, 255, 0xFFFF],
+                description='Outer Header Creation IE declared length',
+            ),
+            FieldDefinition(
+                name='ohc_description',
+                offset=None,
+                size=2,
+                encoding='uint16_be',
+                valid_values=[0x0100, 0x0200],
+                boundary_values=[0x0000, 0x0001, 0xFFFF],
+                description='Outer Header Creation Description bitmask',
+            ),
+            FieldDefinition(
+                name='sdf_flow_description_variant',
+                offset=None,
+                size=None,
+                encoding='string',
+                valid_values=['valid'],
+                boundary_values=['empty', 'spaces', 'nul', 'long_tokens', 'oversized'],
+                description='SDF Filter flow-description content family',
+            ),
+            FieldDefinition(
+                name='sdf_declared_flow_len',
+                offset=None,
+                size=2,
+                encoding='uint16_be',
+                valid_values=[34],
+                boundary_values=[0, 1, 2, 32, 255, 1024, 0xFFFF],
+                description='Internal flow_description_len inside SDF Filter',
+            ),
+            FieldDefinition(
+                name='ie_declared_len',
+                offset=None,
+                size=2,
+                encoding='uint16_be',
+                valid_values=[4],
+                boundary_values=[0, 1, 2, 3, 5, 255, 0xFFFF],
+                description='Declared length for fixed-width PFCP integer IEs',
+            ),
+            FieldDefinition(
+                name='pdr_far_consistency_mode',
+                offset=None,
+                size=None,
+                encoding='string',
+                valid_values=['valid'],
+                boundary_values=['missing_far', 'far_id_mismatch', 'zero_ids',
+                                 'max_ids', 'duplicate_pdr', 'duplicate_far'],
+                description='PDR/FAR consistency variant',
             ),
             FieldDefinition(
                 name='pdr_count',
@@ -559,6 +968,17 @@ class PfcpAdapter(ProtocolAdapter):
                 description='Number of Create PDR IEs to include',
             ),
         ]
+        if self._core == 'free5gc':
+            fields.append(FieldDefinition(
+                name='pfcp_seq_extra_bytes',
+                offset=None,
+                size=1,
+                encoding='uint8',
+                valid_values=[],
+                boundary_values=[1, 2, 3, 4, 8],
+                description='Extra octets inserted after the 24-bit PFCP sequence (#496)',
+            ))
+        return fields
 
     def get_mutation_values(self, field_name: str) -> List[Any]:
         return {
@@ -566,14 +986,63 @@ class PfcpAdapter(ProtocolAdapter):
             'session_seid':      [0, 1, _FUZZ_SMF_SEID,
                                   0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
                                   0xDEADBEEFDEADBEEF],
-            'far_action':        [0x02, 0x04, 0x08, 0x00, 0xFF, 0x7F, 0x01],
+            'far_action':        [_PFCP_APPLY_ACTION_FORW, _PFCP_APPLY_ACTION_DROP,
+                                  _PFCP_APPLY_ACTION_BUFF, _PFCP_APPLY_ACTION_NOCP,
+                                  0x0000, 0xFFFF, 0x0001, 0x00FF, 0xFF00],
+            'ohc_length':        [4, 8, 10, 0, 1, 2, 3, 12, 16, 255, 65535],
+            'ohc_description':   [0x0100, 0x0200, 0x0000, 0x0001, 0x0002, 0xFFFF],
+            'sdf_flow_description_variant':
+                                  ['valid', 'empty', 'spaces', 'nul', 'short',
+                                   'invalid_keyword', 'long_tokens', 'oversized'],
+            'sdf_declared_flow_len':
+                                  [34, 0, 1, 2, 32, 255, 1024, 65535],
+            'ie_declared_len':   [4, 0, 1, 2, 3, 5, 255, 65535],
+            'pdr_far_consistency_mode':
+                                  ['valid', 'missing_far', 'far_id_mismatch',
+                                   'zero_ids', 'max_ids', 'duplicate_pdr',
+                                   'duplicate_far'],
             'pdr_count':         [1, 2, 0, 8, 16, 255],
+            'pfcp_seq_extra_bytes': [1, 2, 3, 4, 8] if self._core == 'free5gc' else [],
         }.get(field_name, [])
+
+    def get_field_message_type(self, field_name: str) -> Optional[str]:
+        """Map semantic fields to their primary carrier message type.
+
+        This mirrors the SBI adapter style: a scenario names relevant fields,
+        and each field is tied to the PFCP message where it actually appears.
+        """
+        return {
+            'node_id_len_extra': 'assoc_setup_overflow_node_id',
+            'session_seid': 'session_del_fields',
+            'far_action': 'session_estab_outer_header_creation_fields',
+            'ohc_length': 'session_estab_outer_header_creation_fields',
+            'ohc_description': 'session_estab_outer_header_creation_fields',
+            'sdf_flow_description_variant': 'session_estab_sdf_filter_fields',
+            'sdf_declared_flow_len': 'session_estab_sdf_filter_fields',
+            'ie_declared_len': 'heartbeat_short_integer_ie',
+            'pdr_far_consistency_mode': 'session_estab_pdr_far_consistency',
+            'pdr_count': 'session_estab',
+            'pfcp_seq_extra_bytes': ('free5gc_heartbeat_sequence_overflow'
+                                      if self._core == 'free5gc' else None),
+        }.get(field_name)
 
     # ── Message types ─────────────────────────────────────────────────────────
 
     def get_message_types(self) -> List[str]:
-        return list(_MSG_TYPES_LIST)
+        messages = list(_MSG_TYPES_LIST)
+        if self._core == 'free5gc':
+            messages.extend(_FREE5GC_CRASH_MSG_TYPES)
+        return messages
+
+    # Only these requests need the UPF-assigned SEID, learned from the preceding
+    # Session Establishment Response. Deliberately keep invalid-SEID mutations
+    # (session_del_fields and session_del_unknown_seid) built as before.
+    _STATE_DEPENDENT_MSGS = frozenset({
+        'session_mod', 'session_del', 'free5gc_session_mod_sdf_filter',
+    })
+
+    def is_state_dependent(self, message_type: str) -> bool:
+        return message_type in self._STATE_DEPENDENT_MSGS
 
     # ── Message building ──────────────────────────────────────────────────────
 
@@ -584,8 +1053,15 @@ class PfcpAdapter(ProtocolAdapter):
         seq     = self._next_seq()
         seid    = int(fields.get('session_seid', self._remote_seid))
         extra   = int(fields.get('node_id_len_extra', 0))
-        action  = int(fields.get('far_action', 0x04))
+        action  = int(fields.get('far_action', _PFCP_APPLY_ACTION_FORW))
         local   = self._local_seid
+        ohc_len = int(fields.get('ohc_length', 8))
+        ohc_desc = int(fields.get('ohc_description', 0x0100))
+        sdf_variant = str(fields.get('sdf_flow_description_variant', 'valid'))
+        sdf_len_raw = fields.get('sdf_declared_flow_len', None)
+        sdf_len = int(sdf_len_raw) if sdf_len_raw is not None else None
+        ie_len = int(fields.get('ie_declared_len', 4))
+        consistency_mode = str(fields.get('pdr_far_consistency_mode', 'valid'))
 
         if message_type == 'heartbeat':
             return _heartbeat_req(seq)
@@ -624,7 +1100,7 @@ class PfcpAdapter(ProtocolAdapter):
             return _assoc_release_req(smf_ip, seq)
 
         if message_type == 'session_estab':
-            return _session_estab_req(smf_ip, local, seq)
+            return _session_estab_req(smf_ip, local, seq, action=action)
 
         if message_type == 'session_estab_no_far':
             return _session_estab_no_far(smf_ip, local, seq)
@@ -641,8 +1117,41 @@ class PfcpAdapter(ProtocolAdapter):
         if message_type == 'session_estab_bad_cause':
             return _session_estab_bad_cause(smf_ip, local, seq)
 
+        if message_type == 'heartbeat_short_integer_ie':
+            return _heartbeat_short_integer_ie(ie_len, seq)
+
+        if self._core == 'free5gc' and message_type == 'free5gc_heartbeat_sequence_overflow':
+            return _free5gc_heartbeat_sequence_overflow(
+                int(fields.get('pfcp_seq_extra_bytes', 3)), seq)
+
+        if message_type == 'session_estab_outer_header_creation_fields':
+            return _session_estab_outer_header_creation_fields(
+                smf_ip, local, ohc_len, ohc_desc, action, seq)
+
+        if message_type == 'session_estab_ohc_zero_len':
+            return _session_estab_ohc_zero_len(smf_ip, local, seq)
+
+        if message_type == 'session_estab_sdf_filter_fields':
+            return _session_estab_sdf_filter_fields(
+                smf_ip, local, sdf_variant, sdf_len, action, seq)
+
+        if self._core == 'free5gc' and message_type == 'free5gc_session_estab_sdf_filter':
+            return _free5gc_session_estab_sdf_filter(
+                smf_ip, local, declared_flow_len=34 if sdf_len is None else sdf_len,
+                seq=seq)
+
+        if message_type == 'session_estab_pdr_far_consistency':
+            return _session_estab_pdr_far_consistency(
+                smf_ip, local, consistency_mode, action, seq)
+
         if message_type == 'session_mod':
             return _session_mod_req(smf_ip, self._remote_seid or seid, seq)
+
+        if self._core == 'free5gc' and message_type == 'free5gc_session_mod_sdf_filter':
+            return _free5gc_session_mod_sdf_filter(
+                self._remote_seid or seid,
+                declared_flow_len=34 if sdf_len is None else sdf_len,
+                seq=seq)
 
         if message_type == 'session_mod_unknown_seid':
             return _session_mod_unknown_seid(smf_ip, seq)
@@ -655,6 +1164,9 @@ class PfcpAdapter(ProtocolAdapter):
 
         if message_type == 'session_del_zero_seid':
             return _session_del_zero_seid(seq)
+
+        if message_type == 'session_del_fields':
+            return _session_del_fields(seid, seq)
 
         if message_type == 'node_report':
             return _node_report_req(smf_ip, seq)
@@ -676,6 +1188,76 @@ class PfcpAdapter(ProtocolAdapter):
 
     # ── Response parsing ──────────────────────────────────────────────────────
 
+    # Reply types for well-formed PFCP requests. Match on the binary type from
+    # the packet (not the scenario name), so malformed-IE variants still work.
+    _EXPECTED_RESPONSES = {
+        _MSG_HEARTBEAT_REQ: _MSG_HEARTBEAT_RESP,
+        _MSG_ASSOC_SETUP_REQ: _MSG_ASSOC_SETUP_RESP,
+        _MSG_ASSOC_UPDATE_REQ: 8,
+        _MSG_ASSOC_RELEASE_REQ: 10,
+        _MSG_NODE_REPORT_REQ: 13,
+        _MSG_SESSION_ESTAB_REQ: _MSG_SESSION_ESTAB_RESP,
+        _MSG_SESSION_MOD_REQ: 53,
+        _MSG_SESSION_DEL_REQ: 55,
+    }
+
+    @staticmethod
+    def _pfcp_sequence(data: bytes) -> Optional[int]:
+        """Read the 24-bit PFCP sequence from a complete node/session header.
+
+        S=0: sequence at bytes 4..6; S=1: at bytes 12..14.
+        Ignore the declared PFCP payload length: fuzzed length fields need
+        not equal the datagram length.
+        """
+        if len(data) < 4:
+            return None
+        offset = 12 if data[0] & 0x01 else 4
+        if len(data) < offset + 4:
+            return None
+        return int.from_bytes(data[offset:offset + 3], 'big')
+
+    def recv_response_for_request(self, sock: Any, request: bytes,
+                                  timeout: float, buf_size: int = 4096) -> bytes:
+        """Receive the PFCP reply corresponding to *request*.
+
+        An unsolicited Heartbeat Request (or a delayed response from another
+        action) must not be fed to parse_response(): it would corrupt the
+        setup/SEID state and make the next deferred message use SEID=0.
+        All ignored datagrams share one absolute timeout budget; no extension
+        of the wait is possible even during a flood of unsolicited traffic.
+
+        For unknown/truncated requests without a recognizable PFCP sequence,
+        keep historical fuzzing behavior (return the first datagram).
+        """
+        if not request or len(request) < 2:
+            return self.recv_data(sock, timeout=timeout, buf_size=buf_size)
+        expected_type = self._EXPECTED_RESPONSES.get(request[1])
+        expected_seq = self._pfcp_sequence(request)
+        # Unsupported-version packets may legitimately elicit nonstandard
+        # short Version Not Supported responses. Do not suppress fuzz feedback.
+        version = request[0] >> 5
+        if expected_type is None or expected_seq is None or version != 1:
+            return self.recv_data(sock, timeout=timeout, buf_size=buf_size)
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return b''
+            data = self.recv_data(sock, timeout=remaining, buf_size=buf_size)
+            if not data:
+                return b''
+            resp_type = data[1] if len(data) > 1 else None
+            resp_seq = self._pfcp_sequence(data)
+            # Type 11 is PFCP Version Not Supported Response. It is also a
+            # legitimate response when the sequence number can be matched.
+            if (resp_seq == expected_seq
+                    and resp_type in (expected_type, 11)):
+                return data
+            logger.debug('Ignoring unrelated PFCP datagram: type=%s seq=%s; '
+                         'expected type=%s seq=%s',
+                         resp_type, resp_seq, expected_type, expected_seq)
+
     def parse_response(self, data: bytes) -> Dict[str, Any]:
         if not data:
             return {'type': 'no_response', 'success': False, 'error_code': None}
@@ -685,9 +1267,10 @@ class PfcpAdapter(ProtocolAdapter):
 
         flags    = data[0]
         msg_type = data[1]
-        has_seid = bool(flags & 0x04)
+        has_seid = bool(flags & 0x01)   # S flag is bit 1 per TS 29.244 §7.2.2
 
         resp_map = {
+            _MSG_HEARTBEAT_REQ:  'heartbeat_req',
             _MSG_HEARTBEAT_RESP: 'heartbeat_resp',
             _MSG_ASSOC_SETUP_RESP: 'assoc_setup_resp',
             8:  'assoc_update_resp',
@@ -699,17 +1282,22 @@ class PfcpAdapter(ProtocolAdapter):
         }
         resp_name = resp_map.get(msg_type, f'unknown_{msg_type}')
 
-        # Extract cause and remote SEID from responses
+        # Extract cause and SEIDs from responses.
+        # A response carries TWO distinct SEIDs: the header SEID is OUR OWN (CP)
+        # SEID echoed back by the UPF so we can match the response to our session;
+        # the UPF-assigned SEID to address this session later lives in the F-SEID
+        # IE (UP F-SEID). Keep them apart - only the UP F-SEID is cached.
         cause = None
-        remote_seid = None
+        header_seid = None       # echoed CP SEID (our own) - matching/diagnostics only
+        remote_seid = None       # UP F-SEID from the F-SEID IE - used for later requests
 
         if has_seid and len(data) >= 12:
-            remote_seid = struct.unpack('>Q', data[4:12])[0]
+            header_seid = struct.unpack('>Q', data[4:12])[0]
             ie_offset = 16
         else:
             ie_offset = 8
 
-        # Parse IEs to extract Cause
+        # Parse IEs to extract Cause and the UP F-SEID
         while ie_offset + 4 <= len(data):
             try:
                 ie_type, ie_len = struct.unpack('>HH', data[ie_offset:ie_offset + 4])
@@ -722,7 +1310,7 @@ class PfcpAdapter(ProtocolAdapter):
             except Exception:
                 break
 
-        # Cache remote SEID if we received a session establishment response
+        # Cache the UPF-assigned SEID (UP F-SEID), never the echoed header SEID
         if msg_type == _MSG_SESSION_ESTAB_RESP and remote_seid:
             self._remote_seid = remote_seid
             self._assoc_done = True
@@ -736,6 +1324,7 @@ class PfcpAdapter(ProtocolAdapter):
             'success':     success,
             'error_code':  cause,
             'remote_seid': remote_seid,
+            'header_seid': header_seid,
             'msg_type':    msg_type,
         }
 
@@ -761,16 +1350,33 @@ class PfcpAdapter(ProtocolAdapter):
 
     def compute_reward(self, response: Dict[str, Any], response_time_ms: float,
                        field_mutations: Dict[str, Any],
-                       payload_injections: Dict[str, bytes]) -> float:
-        rtype = response.get('type', 'no_response')
+                       payload_injections: Dict[str, bytes],
+                       log_snapshot: int = 0) -> float:
+        # Authoritative crash signal for PFCP = UPF process death (UDP silence is
+        # NOT). Cache the result so the env can promote it to a real counted crash
+        # without a second pgrep. When down, the env applies the deduped crash
+        # reward + corpus, so return 0 here to avoid double-counting.
+        self._crash_this_step = self._monitor.detect_crash(force_refresh=True)
+        if self._crash_this_step:
+            return 0.0
+
         reward = 0.0
 
-        if rtype == 'no_response':
-            reward = -1.0
-            # No response after a fuzz message could mean a crash — small bonus
-            if self._assoc_done:
-                reward = 5.0
-            return reward
+        # Log-anomaly reward, scoped to lines written SINCE the snapshot so a
+        # FATAL/assert produced by THIS request is rewarded (and cannot be farmed
+        # across steps — this mirrors the SBI reward-scoping architecture).
+        # anomaly_score already weights fatal/assert lines near 1.0.
+        if log_snapshot > 0:
+            new_lines = self._monitor.lines_since_snapshot(log_snapshot)
+            score = self._monitor.anomaly_score(lines=new_lines)
+            if score > 0:
+                reward += min(score * 60.0, 60.0)
+
+        rtype = response.get('type', 'no_response')
+
+        # No reply is NORMAL for malformed PFCP over UDP — no silence-farming bonus.
+        if rtype in ('no_response', 'closed'):
+            return reward - 1.0
 
         # Base reward for getting a real PFCP response
         reward += 5.0
@@ -859,7 +1465,7 @@ class PfcpAdapter(ProtocolAdapter):
     # ── Scenarios ─────────────────────────────────────────────────────────────
 
     def get_scenarios(self) -> List[FuzzScenario]:
-        return [
+        scenarios = [
             FuzzScenario(
                 name='pfcp_fuzz_assoc_node_id',
                 target_api='PFCP_NODE',
@@ -908,7 +1514,7 @@ class PfcpAdapter(ProtocolAdapter):
                 setup_messages=['assoc_setup', 'session_estab'],
                 fuzz_message='session_del_unknown_seid',
                 description='Session Deletion with unknown SEID after valid establishment',
-                relevant_fields=['session_seid'],
+                relevant_fields=[],
             ),
             FuzzScenario(
                 name='pfcp_fuzz_assoc_garbage_ie',
@@ -927,7 +1533,123 @@ class PfcpAdapter(ProtocolAdapter):
                             '0x00=no action, 0xFF=all bits set; tests action mask validation',
                 relevant_fields=['far_action'],
             ),
+            # ── PFCP guided IE-level scenarios ───────────────────────────────────
+            FuzzScenario(
+                name='pfcp_fuzz_outer_header_creation_fields',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup'],
+                fuzz_message='session_estab_outer_header_creation_fields',
+                description='Guided PFCP mutation of FAR/ForwardingParameters/'
+                            'OuterHeaderCreation fields. RL chooses length, description '
+                            'and FAR action instead of replaying one exact PoC.',
+                relevant_fields=['ohc_length', 'ohc_description', 'far_action'],
+            ),
+            FuzzScenario(
+                name='pfcp_fuzz_sdf_filter_fields',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup'],
+                fuzz_message='session_estab_sdf_filter_fields',
+                description='Guided PFCP mutation of Create PDR / PDI / SDF Filter. '
+                            'RL chooses flow-description variant and declared length.',
+                relevant_fields=['sdf_flow_description_variant',
+                                  'sdf_declared_flow_len', 'far_action'],
+            ),
+            FuzzScenario(
+                name='pfcp_fuzz_short_integer_ie',
+                target_api='PFCP_NODE',
+                setup_messages=[],
+                fuzz_message='heartbeat_short_integer_ie',
+                description='Guided TLV mutation for fixed-width integer IEs. '
+                            'Recovery Time Stamp is used as a carrier; RL chooses '
+                            'the declared IE length (#4568 family).',
+                relevant_fields=['ie_declared_len'],
+            ),
+            FuzzScenario(
+                name='pfcp_fuzz_pdr_far_consistency',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup'],
+                fuzz_message='session_estab_pdr_far_consistency',
+                description='Guided consistency mutation between Create PDR and Create FAR: '
+                            'missing FAR, mismatched IDs, zero/max IDs and duplicates.',
+                relevant_fields=['pdr_far_consistency_mode', 'far_action'],
+            ),
+
+            FuzzScenario(
+                name='pfcp_fuzz_session_delete_state',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup', 'session_estab'],
+                fuzz_message='session_del',
+                description='Guided PFCP session deletion probe after valid establishment. '
+                            'Useful for #2643-style leak/state cleanup testing, but it '
+                            'requires memory/RSS or Valgrind-style monitoring to confirm leaks.',
+                relevant_fields=[],
+            ),
+            FuzzScenario(
+                name='pfcp_fuzz_session_delete_seid_boundary',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup', 'session_estab'],
+                fuzz_message='session_del_fields',
+                description='PFCP Session Deletion with a fuzzed SEID after a valid '
+                            'establishment. The mutated SEID goes straight on the wire '
+                            '(invalid / out-of-domain SEID against a live session).',
+                relevant_fields=['session_seid'],
+            ),
+
+            # ── Exact known-bug calibration scenarios ─────────────────────────────
+            FuzzScenario(
+                name='known_4423_ohc_zero_len',
+                target_api='PFCP_SESSION',
+                setup_messages=['assoc_setup'],
+                fuzz_message='session_estab_ohc_zero_len',
+                description='Exact Open5GS #4423 calibration: OuterHeaderCreation IE '
+                            'length=0 inside FAR/ForwardingParameters. Expected effect: '
+                            'UPF SIGABRT / DoS.',
+                relevant_fields=[],
+            ),
         ]
+        if self._core == 'free5gc':
+            # Crash-path regression and exploration actions ONLY for free5GC.
+            # The all-core guided SDF scenario already exists and stays intact.
+            scenarios.extend([
+                FuzzScenario(
+                    name='free5gc_1245_sdf_establishment_crash',
+                    target_api='PFCP_SESSION',
+                    setup_messages=['assoc_setup'],
+                    fuzz_message='free5gc_session_estab_sdf_filter',
+                    description='free5GC #1245: one-byte SDF Flow Description with '
+                                'inconsistent declared length in Session Establishment',
+                    relevant_fields=['sdf_declared_flow_len'],
+                ),
+                FuzzScenario(
+                    name='free5gc_746_sdf_modification_crash',
+                    target_api='PFCP_SESSION',
+                    setup_messages=['assoc_setup', 'session_estab'],
+                    fuzz_message='free5gc_session_mod_sdf_filter',
+                    description='free5GC #746: SDF Filter length mismatch in '
+                                'Session Modification. Requires the UPF-assigned '
+                                'SEID; prebuilt sequences currently limit reachability.',
+                    relevant_fields=['sdf_declared_flow_len'],
+                ),
+                FuzzScenario(
+                    name='free5gc_731_huge_seid_deletion_crash',
+                    target_api='PFCP_SESSION',
+                    setup_messages=['assoc_setup'],
+                    fuzz_message='session_del_fields',
+                    description='free5GC #731: deletion with out-of-range SEID, '
+                                'including max uint64 (reported on v4.0.1)',
+                    relevant_fields=['session_seid'],
+                ),
+                FuzzScenario(
+                    name='free5gc_496_sequence_overflow_crash',
+                    target_api='PFCP_NODE',
+                    setup_messages=['assoc_setup'],
+                    fuzz_message='free5gc_heartbeat_sequence_overflow',
+                    description='free5GC #496: malformed PFCP Heartbeat sequence '
+                                'boundary, with extra octets after the 24-bit field',
+                    relevant_fields=['pfcp_seq_extra_bytes'],
+                ),
+            ])
+        return scenarios
 
     # ── Payload targets ───────────────────────────────────────────────────────
 
@@ -942,7 +1664,7 @@ class PfcpAdapter(ProtocolAdapter):
     # ── Observation ───────────────────────────────────────────────────────────
 
     def get_observation_size(self) -> int:
-        return len(_RESP_TYPES) + len(_MSG_TYPES_LIST) + 6
+        return len(_RESP_TYPES) + len(self.get_message_types()) + 6
 
     def encode_observation(self, fields: Dict[str, Any],
                            response_history: List[str],
@@ -962,7 +1684,7 @@ class PfcpAdapter(ProtocolAdapter):
         for i, resp in enumerate(response_history[-5:]):
             if resp in _RESP_TYPES:
                 obs[offset + i] = _RESP_TYPES.index(resp) / len(_RESP_TYPES)
-        offset += len(_MSG_TYPES_LIST)
+        offset += len(self.get_message_types())
 
         # State flags
         obs[offset]     = float(self._assoc_done)
@@ -978,56 +1700,64 @@ class PfcpAdapter(ProtocolAdapter):
 
     def check_health(self, host: str, port: int,
                      timeout: float = 5.0) -> HealthCheckResult:
-        self._smf_ip = host
+        # The target host is the UPF, not our CP address.  In particular,
+        # checking health must never rewrite the advertised/local SMF IP.
+        # Authoritative liveness = UPF process, not UDP reachability. A dead UPF
+        # and a live-but-silent UPF look identical over UDP, so the process check
+        # is what lets the env distinguish a crash (process_alive=False) from
+        # ordinary silence.  force_refresh=True bypasses the k8s pod-info cache so
+        # this crash-confirmation read reflects state AFTER the current request,
+        # not a snapshot taken before it (which would mis-attribute the crash).
+        if not self._monitor.is_alive('UPF', force_refresh=True):
+            return HealthCheckResult(
+                is_healthy=False,
+                latency_ms=0.0,
+                error='UPF process not running',
+                details={'process_alive': False},
+            )
+
+        # Process alive → probe PFCP for latency, but never report the UPF as down
+        # just because UDP is silent (silence is normal for malformed input).
         t0 = time.monotonic()
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if hasattr(socket, 'SO_REUSEPORT'):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            try:
-                sock.bind(('', self.LOCAL_PFCP_PORT))
-            except OSError:
-                pass   # port already bound (training socket still open) — fine
-            sock.settimeout(timeout)
-            probe = _heartbeat_req(seq=0xFFFF)
-            sock.sendto(probe, (host, port))
+            # Use an independent ephemeral health-probe socket.  Never bind
+            # to the training socket's CP IP:port with SO_REUSEPORT: doing so
+            # could consume a response intended for a fuzzing action.
+            sock.bind((self._smf_ip, 0))
+            probe_timeout = min(timeout, 0.5)
+            sock.settimeout(probe_timeout)
+            sock.sendto(_heartbeat_req(seq=0xFFFF), (host, port))
             try:
                 data, _ = sock.recvfrom(512)
                 latency = (time.monotonic() - t0) * 1000
-                resp = self.parse_response(data)
                 return HealthCheckResult(
                     is_healthy=True,
                     latency_ms=latency,
-                    details={'response_type': resp['type']},
+                    details={'process_alive': True,
+                             'response_type': self.parse_response(data)['type']},
                 )
             except socket.timeout:
-                # UDP timeout doesn't mean the UPF is down — it may just
-                # not respond to Heartbeat from unknown peers.
-                # Try an Association Setup to confirm reachability.
-                assoc = _assoc_setup_req(host)
-                sock.sendto(assoc, (host, port))
-                try:
-                    data, _ = sock.recvfrom(512)
-                    latency = (time.monotonic() - t0) * 1000
-                    return HealthCheckResult(
-                        is_healthy=True,
-                        latency_ms=latency,
-                        details={'response_type': 'assoc_resp_on_heartbeat_timeout'},
-                    )
-                except socket.timeout:
-                    return HealthCheckResult(
-                        is_healthy=True,   # assume up; UDP is fire-and-forget
-                        latency_ms=timeout * 1000,
-                        details={'note': 'no response but UDP port reachable'},
-                    )
+                # No PFCP reply but the process is alive — healthy (UDP is
+                # fire-and-forget; the UPF may not answer probes from an unknown peer).
+                return HealthCheckResult(
+                    is_healthy=True,
+                    latency_ms=probe_timeout * 1000,
+                    details={'process_alive': True,
+                             'note': 'process alive, no PFCP reply'},
+                )
         except Exception as exc:
+            # Socket-level failure while the process is alive → alive/unresponsive,
+            # not a crash.
             return HealthCheckResult(
-                is_healthy=False,
+                is_healthy=True,
+                latency_ms=0.0,
                 error=str(exc),
+                details={'process_alive': True},
             )
         finally:
             try:
                 sock.close()
             except Exception:
                 pass
+
