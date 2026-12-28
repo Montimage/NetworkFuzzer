@@ -20,6 +20,7 @@ Usage:
         --called-ae ORTHANC --mode semantic --timesteps 10000
 """
 
+import json
 import os
 import sys
 import time
@@ -77,7 +78,7 @@ Examples:
     # Protocol-specific options — DICOM
     parser.add_argument("--called-ae", type=str, default="ORTHANC",
                         help="DICOM: Called AE title")
-    parser.add_argument("--calling-ae", type=str, default="FUZZER",
+    parser.add_argument("--calling-ae", type=str, default="NETWORKFUZZER",
                         help="DICOM: Calling AE title")
 
     # Protocol-specific options — NGAP / open5GS
@@ -293,6 +294,9 @@ Examples:
     parser.add_argument('--gtpu-kernel-jsonl',
                         default='fuzzer/data/kernel_events_gtpu.jsonl',
                         help='Passive per-message kernel event log (JSONL)')
+    # Seed corpus
+    parser.add_argument("--seed-dir", type=str, default=None,
+                        help="Directory with prior corpus .json files to seed field mutations")
 
     args = parser.parse_args()
 
@@ -689,26 +693,44 @@ Examples:
             label += (" " if label else "") + f"scenarios={scenario_filter}"
         print(f"Action filter: {label}")
 
-    env = GenericFuzzEnv(
-        adapter=adapter,
-        target_host=args.target_host,
-        target_port=target_port,
-        max_steps=args.max_steps,
-        mode=args.mode,
-        recv_timeout=args.recv_timeout,
-        connect_timeout=args.connect_timeout,
-        inter_step_delay=args.inter_step_delay,
-        persistent_conn=args.persistent_conn,
-        scenario_filter=scenario_filter,
-        api_filter=api_filter,
-        seq_reward=args.seq_reward,
-        anneal_steps=(args.anneal_steps if args.anneal_steps is not None
-                      else args.timesteps),
-        no_spec_mutations=args.no_spec_mutations,
-        no_stateful_chains=args.no_stateful_chains,
-    )
+    # DICOM uses its own self-contained env (dicom_env.DicomFuzzEnv) with the
+    # DICOM-tuned execution loop (flood mode, per-PDU adaptive timeouts, payload
+    # routing, seed corpus). All other protocols (NGAP/PFCP/GTP-U/SBI/NAS/ella)
+    # use the 5G/generic engine (generic_env.GenericFuzzEnv) with its stateful
+    # chains, spec mutations, deferred-state hooks and process-death crash
+    # promotion. Kept as separate classes so the two engines never conflict.
+    if args.protocol == 'dicom':
+        from fuzzer.rl.base.dicom_env import DicomFuzzEnv
+        env = DicomFuzzEnv(
+            adapter=adapter,
+            target_host=args.target_host,
+            target_port=target_port,
+            max_steps=args.max_steps,
+            mode=args.mode,
+            corpus_dir=args.output_dir,
+            seed_dir=args.seed_dir,
+        )
+    else:
+        env = GenericFuzzEnv(
+            adapter=adapter,
+            target_host=args.target_host,
+            target_port=target_port,
+            max_steps=args.max_steps,
+            mode=args.mode,
+            recv_timeout=args.recv_timeout,
+            connect_timeout=args.connect_timeout,
+            inter_step_delay=args.inter_step_delay,
+            persistent_conn=args.persistent_conn,
+            scenario_filter=scenario_filter,
+            api_filter=api_filter,
+            seq_reward=args.seq_reward,
+            anneal_steps=(args.anneal_steps if args.anneal_steps is not None
+                          else args.timesteps),
+            no_spec_mutations=args.no_spec_mutations,
+            no_stateful_chains=args.no_stateful_chains,
+        )
 
-    if args.amf_restart_cmd:
+    if args.amf_restart_cmd and hasattr(env, 'set_restart_cmd'):
         env.set_restart_cmd(args.amf_restart_cmd)
         print(f"Auto-restart: {args.amf_restart_cmd}")
 
@@ -779,7 +801,7 @@ Examples:
             # the test episodes produce meaningful rewards rather than all 0.0.
             if args.target_host:
                 health = adapter.check_health(args.target_host, target_port)
-                if not health.is_healthy and args.amf_restart_cmd:
+                if not health.is_healthy and args.amf_restart_cmd and hasattr(env, '_restart_server'):
                     print("Server down before test — restarting...")
                     env._restart_server()
                     health = adapter.check_health(args.target_host, target_port)
@@ -812,8 +834,14 @@ Examples:
 
                 if info.get('crash'):
                     total_crashes += 1
+                    if pdu_bytes:
+                        p = env.save_corpus_entry('crash', i, pdu_bytes, ep_reward, info)
+                        print(f"      [SAVED CRASH] {p}")
                 if info.get('hang'):
                     total_hangs += 1
+                    if pdu_bytes:
+                        p = env.save_corpus_entry('hang', i, pdu_bytes, ep_reward, info)
+                        print(f"      [SAVED HANG]  {p}")
 
                 # Track action effectiveness
                 action_key = f"{action_type}"
