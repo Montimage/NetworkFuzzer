@@ -235,6 +235,65 @@ Examples:
                              "training mutates setup steps (explore error paths); late "
                              "training keeps them valid so the resource is created.")
 
+    # ── free5GC runtime / Kubernetes (PFCP, GTP-U, and free5GC SBI/NGAP) ──────
+    parser.add_argument("--free5gc-runtime", type=str, default="local",
+                        choices=["local", "k8s"],
+                        help="How free5GC is executed: local processes or Kubernetes "
+                             "(default: local). Ignored for --core open5gs.")
+    parser.add_argument("--kubeconfig", type=str,
+                        default=os.path.expanduser("~/.kube/free5gc-config"),
+                        help="Kubernetes kubeconfig used by the free5GC k8s monitor "
+                             "(default: ~/.kube/free5gc-config)")
+    parser.add_argument("--k8s-cp-namespace", type=str, default="cp",
+                        help="Kubernetes namespace containing free5GC control-plane NFs "
+                             "(default: cp)")
+    parser.add_argument("--k8s-up-namespace", type=str, default="up",
+                        help="Kubernetes namespace containing the free5GC UPF "
+                             "(default: up)")
+    parser.add_argument("--pfcp-cp-ip", type=str, default=None, dest="pfcp_cp_ip",
+                        help="PFCP fuzzer's OWN address, announced as Node ID / "
+                             "F-SEID CP address (the fake SMF identity). Distinct "
+                             "from --target-host (the UPF). Default: adopt "
+                             "--target-host (legacy localhost behaviour only).")
+
+    # ── GTP-U data-plane / internal PFCP state ───────────────────────────────
+    parser.add_argument("--gtpu-pfcp-host", type=str, default=None,
+                        help="GTP-U: UPF N4/PFCP host (default: --target-host)")
+    parser.add_argument("--gtpu-pfcp-port", type=int, default=8805,
+                        help="GTP-U: UPF N4/PFCP port (default: 8805)")
+    parser.add_argument("--gtpu-pfcp-cp-ip", type=str, default="127.0.0.6",
+                        help="GTP-U: local CP IP used by the internal PFCP manager")
+    parser.add_argument("--gtpu-pfcp-cp-port", type=int, default=8805,
+                        help="GTP-U: local PFCP source port (default: 8805)")
+    parser.add_argument("--gtpu-teid-base", type=str, default="0x10000001",
+                        help="GTP-U: first internally provisioned TEID")
+    parser.add_argument("--gtpu-ue-ip", type=str, default="10.45.0.2",
+                        help="GTP-U: UE IP installed in the baseline PDR")
+    parser.add_argument("--gtpu-sdf", type=str, default=None,
+                        help="GTP-U: SDF filter installed in the baseline PDR")
+    parser.add_argument("--no-gtpu-auto-pfcp", action="store_true",
+                        help="Disable internal PFCP/TEID provisioning and use the "
+                             "legacy external GTPU_KNOWN_TEID setup")
+    parser.add_argument("--gtpu-observe-forwarding", action="store_true",
+                        help="GTP-U: passively observe whether the UPF forwarded a "
+                             "G-PDU to the FAR peer's UDP/2152 (observation only)")
+    # Passive gtp5g kernel-log monitor (GTP-U free5GC k8s only; NO PPO reward).
+    parser.add_argument('--gtpu-observe-kernel', action='store_true',
+                        help='GTP-U free5GC k8s only: passive gtp5g kernel logs, NO PPO reward')
+    parser.add_argument('--gtpu-kernel-ssh-host', default=None,
+                        help='Worker SSH host for /dev/kmsg capture')
+    parser.add_argument('--gtpu-kernel-ssh-config', default=None,
+                        help='SSH config file for the worker connection')
+    parser.add_argument('--gtpu-kernel-ssh-user', default='vagrant',
+                        help='Worker SSH user without --gtpu-kernel-ssh-config')
+    parser.add_argument('--gtpu-kernel-ssh-key', default=None,
+                        help='Worker SSH identity file without --gtpu-kernel-ssh-config')
+    parser.add_argument('--gtpu-kernel-ssh-port', type=int, default=22,
+                        help='Worker SSH port without --gtpu-kernel-ssh-config')
+    parser.add_argument('--gtpu-kernel-jsonl',
+                        default='fuzzer/data/kernel_events_gtpu.jsonl',
+                        help='Passive per-message kernel event log (JSONL)')
+
     args = parser.parse_args()
 
     # Multi-NF sequential dispatch: re-invoke once per NF type as a subprocess
@@ -344,6 +403,19 @@ Examples:
     _free5gc_dir = args.free5gc_dir or os.path.expanduser('~/free5gc')
     _bin_dir = os.path.join(_free5gc_dir, 'bin') if args.core == 'free5gc' else None
 
+    # free5GC Kubernetes runtime helpers (PFCP/GTP-U, and free5GC SBI/NGAP).
+    _free5gc_k8s = (args.core == 'free5gc'
+                    and getattr(args, 'free5gc_runtime', 'local') == 'k8s')
+    _kubeconfig = os.path.expanduser(args.kubeconfig) if getattr(args, 'kubeconfig', None) else None
+
+    # Passive GTP-U kernel monitor: guard against cross-protocol activation.
+    if getattr(args, 'gtpu_observe_kernel', False):
+        if not (args.protocol.lower() == 'gtpu' and args.core == 'free5gc' and _free5gc_k8s):
+            parser.error('--gtpu-observe-kernel requires --protocol gtpu '
+                         '--core free5gc --free5gc-runtime k8s')
+        if not args.gtpu_kernel_ssh_host:
+            parser.error('--gtpu-observe-kernel requires --gtpu-kernel-ssh-host')
+
     # Get protocol adapter
     try:
         adapter_kwargs = {}
@@ -407,6 +479,61 @@ Examples:
                 "core":      args.core,
                 "api_token": getattr(args, "api_token", None),
             }
+        elif args.protocol.lower() == "pfcp":
+            # PFCPAdapter defaults to core=open5gs if core is not forwarded.
+            # Pass it explicitly so --core free5gc really selects the free5GC
+            # monitor, and select kubectl-backed monitoring only for k8s runtime.
+            adapter_kwargs = {
+                "core":          args.core,
+                "nf_log":        args.nf_log or None,
+                "bin_dir":       _bin_dir,
+                "go_cover_dir":  args.go_cover_dir,
+                "runtime":       "k8s" if _free5gc_k8s else "local",
+                "kubeconfig":    _kubeconfig,
+                "k8s_namespace": args.k8s_up_namespace,
+                # Fake-SMF identity (Node ID / F-SEID), decoupled from --target-host
+                # (the UPF's N4 address).  None keeps the legacy behaviour.
+                "cp_ip":         args.pfcp_cp_ip,
+            }
+            if _free5gc_k8s and not args.pfcp_cp_ip:
+                raise SystemExit(
+                    "ERROR: --core free5gc --free5gc-runtime k8s --protocol pfcp "
+                    "requires --pfcp-cp-ip. Without it the fake SMF adopts "
+                    "--target-host (the UPF's own N4 address) as its Node ID / "
+                    "F-SEID, producing a scientifically invalid campaign. Set it "
+                    "to the fuzzer's own source address toward the UPF — on the "
+                    "host: `ip route get <UPF-N4-IP>` and use the `src` field."
+                )
+        elif args.protocol.lower() == "gtpu":
+            _auto_pfcp = (
+                (args.core == "open5gs" or _free5gc_k8s)
+                and not args.no_gtpu_auto_pfcp
+            )
+            adapter_kwargs = {
+                "target_host":        args.target_host or "127.0.0.1",
+                "target_port":        args.target_port or 2152,
+                "core":               args.core,
+                "nf_log":             args.nf_log or None,
+                "free5gc_runtime":    args.free5gc_runtime,
+                "kubeconfig":         _kubeconfig,
+                "k8s_namespace":      args.k8s_up_namespace,
+                "auto_pfcp":          _auto_pfcp,
+                "pfcp_host":          args.gtpu_pfcp_host or args.target_host,
+                "pfcp_port":          args.gtpu_pfcp_port,
+                "pfcp_cp_ip":         args.gtpu_pfcp_cp_ip,
+                "pfcp_cp_port":       args.gtpu_pfcp_cp_port,
+                "pfcp_teid_base":     int(args.gtpu_teid_base, 0),
+                "pfcp_ue_ip":         args.gtpu_ue_ip,
+                "pfcp_sdf":           args.gtpu_sdf,
+                "observe_forwarding": args.gtpu_observe_forwarding,
+                "observe_kernel":     args.gtpu_observe_kernel,
+                "kernel_ssh_host":    args.gtpu_kernel_ssh_host,
+                "kernel_ssh_config":  args.gtpu_kernel_ssh_config,
+                "kernel_ssh_user":    args.gtpu_kernel_ssh_user,
+                "kernel_ssh_key":     args.gtpu_kernel_ssh_key,
+                "kernel_ssh_port":    args.gtpu_kernel_ssh_port,
+                "kernel_jsonl_path":  args.gtpu_kernel_jsonl,
+            }
         adapter = get_protocol_adapter(args.protocol, **adapter_kwargs)
     except ValueError as e:
         logger.error(str(e))
@@ -436,7 +563,12 @@ Examples:
 
     # Derive --restart-cmd from the core build tree when not specified
     if not args.amf_restart_cmd:
-        nf = args.nf_type.lower() if args.protocol.lower() == 'sbi' else 'amf'
+        if args.protocol.lower() == 'sbi':
+            nf = args.nf_type.lower()
+        elif args.protocol.lower() in ('gtpu', 'pfcp'):
+            nf = 'upf'          # PFCP/N4 and GTP-U/N3 both target the UPF
+        else:
+            nf = 'amf'
         if args.core == 'ella':
             # ella-core: single cored process (snap or ASAN source build)
             _ella_script = os.path.join(os.getcwd(), 'scripts', 'ella.sh')
