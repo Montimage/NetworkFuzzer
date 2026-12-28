@@ -30,7 +30,7 @@ def create_agent(env, algorithm="DQN", policy_kwargs=None, **kwargs):
         policy_kwargs = dict(net_arch=[256, 128])
 
     defaults = {
-        "verbose": 1,
+        "verbose": 0,   # suppress SB3 per-episode output
         "policy_kwargs": policy_kwargs,
     }
     defaults.update(kwargs)
@@ -72,17 +72,23 @@ def create_agent(env, algorithm="DQN", policy_kwargs=None, **kwargs):
 
 
 class ProgressCallback:
-    """Callback to show training progress with hangs/crashes."""
+    """Time-based progress callback (prints every 60s regardless of step count)."""
 
-    def __init__(self, log_interval=500, total_timesteps=10000):
-        self.log_interval = log_interval
+    def __init__(self, log_interval=500, total_timesteps=10000, print_every_sec=60,
+                 fuzz_env=None):
+        self.log_interval = log_interval        # kept for compat, not used for printing
         self.total_timesteps = total_timesteps
+        self.print_every_sec = print_every_sec
         self.hangs = 0
         self.crashes = 0
         self.unique_crashes = 0
         self.last_log = 0
         self.num_timesteps = 0
         self.start_time = time.monotonic()
+        self.last_print_time = time.monotonic()
+        # Direct reference to the underlying GenericFuzzEnv — avoids fragile
+        # SB3 locals_ introspection which fails silently across SB3 versions.
+        self._fuzz_env = fuzz_env
 
     def __call__(self, locals_, globals_):
         """Called after each step."""
