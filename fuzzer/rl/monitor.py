@@ -11,9 +11,13 @@ classes.  The old files are left in place for reference.
 """
 
 import os
+import threading
+from collections import deque
 import re
+import json
 import subprocess
 import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
@@ -477,6 +481,127 @@ _FATAL_RE: Dict[str, re.Pattern] = {
 
 
 # ---------------------------------------------------------------------------
+# Live K8s log follower
+# ---------------------------------------------------------------------------
+
+class _K8sLogFollower:
+    """Background thread that tails an NF's pod logs in real time (free5GC/K8s).
+
+    `kubectl logs --previous` only reaches one restart back, but a UPF panic
+    triggers a gtp5g "file exists" restart cascade that pushes the panic
+    container several restarts back within milliseconds. A persistent
+    `kubectl logs -f`, re-spawned whenever the current container ends, records
+    every line (including the panic) in a rolling in-memory buffer the instant
+    it is written — so the crash signature survives the cascade.
+
+    Best-effort and self-contained: it never raises into the caller, runs as a
+    daemon thread (dies with the process), and resolves the pod itself so it is
+    decoupled from NfMonitor's pod cache. On each re-attach it also pulls the
+    just-ended container's tail via --previous as insurance against lines the
+    stream missed at exit.
+    """
+
+    def __init__(self, kubeconfig: Optional[str], namespace: str, token: str,
+                 maxlines: int = 50000):
+        self._kubeconfig = kubeconfig
+        self._namespace = namespace
+        self._token = token
+        # (seq, line): the monotonically increasing seq lets a reader take only
+        # the lines produced SINCE a mark, so each crash is scoped to its own
+        # window and never inherits an earlier crash's signature.
+        self._buf: "deque[Tuple[int, str]]" = deque(maxlen=maxlines)
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _kubectl(self, *args: str) -> List[str]:
+        cmd = ['kubectl']
+        if self._kubeconfig:
+            cmd += ['--kubeconfig', self._kubeconfig]
+        cmd += ['-n', self._namespace, *args]
+        return cmd
+
+    def _resolve_pod(self) -> Optional[str]:
+        try:
+            r = subprocess.run(
+                self._kubectl('get', 'pods', '-o',
+                              'jsonpath={range .items[*]}{.metadata.name}{" "}'
+                              '{.status.phase}{"\\n"}{end}'),
+                capture_output=True, text=True, timeout=5)
+            if r.returncode != 0:
+                return None
+            running, any_match = None, None
+            for line in r.stdout.splitlines():
+                name, _, phase = line.partition(' ')
+                if self._token not in name.lower():
+                    continue
+                any_match = any_match or name
+                if phase == 'Running':
+                    running = running or name
+            return running or any_match
+        except Exception:
+            return None
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        p = self._proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def mark(self) -> int:
+        """Current cursor: pass to snapshot_since() to get only later lines."""
+        with self._lock:
+            return self._seq
+
+    def snapshot_since(self, mark: int) -> List[str]:
+        """Lines produced AFTER `mark` — i.e. this crash's own window."""
+        with self._lock:
+            return [ln for seq, ln in self._buf if seq > mark]
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            pod = self._resolve_pod()
+            if not pod:
+                self._stop.wait(0.5)
+                continue
+            try:
+                # --tail=0: only lines produced DURING the run (a pre-run panic
+                # from earlier testing must not land in the buffer).
+                self._proc = subprocess.Popen(
+                    self._kubectl('logs', '-f', '--timestamps', '--tail=0', pod),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                for line in self._proc.stdout:          # streams until container ends
+                    if self._stop.is_set():
+                        break
+                    with self._lock:
+                        self._seq += 1
+                        self._buf.append((self._seq, line.rstrip('\n')))
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            # Container ended (restart/CrashLoop): re-attach to the new one. NO
+            # --previous backfill here — re-appending the dead container's tail
+            # would give those lines fresh seq numbers that could re-enter a LATER
+            # crash's window, defeating the per-crash cursor. The live -f stream
+            # already captured the panic in real time (stderr is flushed before
+            # exit); if it somehow didn't, the monitor's --previous/current
+            # fallback covers it.
+            if not self._stop.is_set():
+                self._stop.wait(0.3)
+
+
+# ---------------------------------------------------------------------------
 # NfMonitor
 # ---------------------------------------------------------------------------
 
@@ -501,7 +626,10 @@ class NfMonitor:
                  bin_dir:     Optional[str] = None,
                  gcov_gcda_dir: Optional[str] = None,
                  gcov_src_dir:  Optional[str] = None,
-                 go_cover_dir:  Optional[str] = None):
+                 go_cover_dir:  Optional[str] = None,
+                 runtime:     str = 'local',
+                 kubeconfig:  Optional[str] = None,
+                 k8s_namespace: Optional[str] = None):
         if core not in (self.OPEN5GS, self.FREE5GC, self.ELLA):
             raise ValueError(f"Unknown core '{core}'. Use 'open5gs', 'free5gc', or 'ella'.")
         if protocol not in ('ngap', 'sbi'):
@@ -513,6 +641,50 @@ class NfMonitor:
         self._all_nfs    = [self._primary_nf] + self._extra_nfs
         self._protocol   = protocol
         self._bin_dir    = bin_dir  # free5GC bin/ path for specific pgrep
+        self._runtime    = runtime
+        self._kubeconfig = os.path.expanduser(kubeconfig) if kubeconfig else None
+        self._k8s_namespace = k8s_namespace
+        self._k8s_restart_baseline: Dict[str, int] = {}
+        self._k8s_previous_log_nf: Optional[str] = None
+        # Frozen crash-log snapshot so get_crash_signature() and get_stack_trace()
+        # (called back-to-back in _save_crash_corpus) read the SAME logs — the
+        # container can restart/CrashLoop between two separate kubectl fetches.
+        self._k8s_crash_log_cache: List[str] = []
+        # Identity of the pod each NF's restart baseline belongs to.  A pod
+        # recreation (our --restart-cmd, a reschedule) gives a NEW uid and resets
+        # restartCount to 0; without tracking the uid the stale baseline would
+        # mask the next real crash (0 > old_baseline == False).
+        self._k8s_pod_uid: Dict[str, str] = {}
+        # Short-TTL cache of the last pod probe, keyed by NF.  is_alive,
+        # detect_crash and the log helpers each call _k8s_pod_info within the
+        # same fuzzing step; the cache collapses those into ONE `kubectl get`
+        # per NF per step (throughput + API-server load), and — crucially — a
+        # failed probe (None) is cached too, so all consumers see the SAME
+        # "unknown" verdict for the whole TTL instead of some seeing a phantom
+        # crash.  Value: (monotonic_ts, info_or_None).
+        self._k8s_pod_cache: Dict[str, Tuple[float, Optional[Dict[str, object]]]] = {}
+        self._k8s_cache_ttl: float = 1.0
+
+        if self._runtime not in ('local', 'k8s'):
+            raise ValueError(f"Unknown runtime '{self._runtime}'. Use 'local' or 'k8s'.")
+        if self._runtime == 'k8s' and self._core != self.FREE5GC:
+            raise ValueError("Kubernetes runtime is currently supported only for core='free5gc'.")
+
+        # Live log follower (free5GC/K8s only): `kubectl logs --previous` reaches
+        # only ONE restart back, but a UPF panic here triggers a gtp5g "file
+        # exists" restart cascade that pushes the panic container >1 restart back
+        # within milliseconds — unreachable by the time detect_crash() fires. A
+        # background `kubectl logs -f`, re-attached across restarts, captures the
+        # panic line in real time as it is written, before the container dies.
+        self._k8s_follower: Optional["_K8sLogFollower"] = None
+        self._k8s_follower_mark = 0      # cursor: window start for the next crash
+        if self._runtime == 'k8s':
+            self._k8s_follower = _K8sLogFollower(
+                kubeconfig=self._kubeconfig,
+                namespace=self._k8s_namespace_for_nf(self._primary_nf),
+                token=self._primary_nf.lower(),
+            )
+            self._k8s_follower.start()
 
         # gcov coverage mode (open5GS only, requires --gcov build + gcov_ctrl.so)
         # gcov_gcda_dir: BUILD_DIR/src (where .gcda files are written at runtime)
@@ -560,6 +732,221 @@ class NfMonitor:
         self._file_line_coverage: Set[Tuple[str, int]] = set()
         # RSS baseline per NF for memory growth detection (key=NF name, val=MB)
         self._rss_baseline_mb: Dict[str, Optional[float]] = {}
+
+    # ── Kubernetes helpers (free5GC runtime=k8s) ─────────────────────────
+
+    def _kubectl(self, *args: str, timeout: float = 4.0) -> subprocess.CompletedProcess:
+        cmd = ['kubectl']
+        if self._kubeconfig:
+            cmd += ['--kubeconfig', self._kubeconfig]
+        cmd += list(args)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+    def _k8s_namespace_for_nf(self, nf: str) -> str:
+        if self._k8s_namespace:
+            return self._k8s_namespace
+        return 'up' if nf.upper() == 'UPF' else 'cp'
+
+    # Container states that mean the container died abnormally (as opposed to a
+    # benign Pending/terminating/ContainerCreating window during a rollout).
+    _K8S_CRASH_REASONS = frozenset({
+        'Error', 'CrashLoopBackOff', 'OOMKilled',
+        'RunContainerError', 'StartError', 'DeadlineExceeded',
+    })
+
+    def _k8s_pod_info(self, nf: str, force_refresh: bool = False) -> Optional[Dict[str, object]]:
+        """Cached front-end for _k8s_pod_info_raw.
+
+        Returns the raw probe result, or the cached one when it is younger than
+        _k8s_cache_ttl.  A None (probe failed / pod not found) is cached too, so
+        every consumer in the same step agrees on "unknown" rather than one of
+        them spuriously reporting the NF dead.  Return value semantics:
+          dict  -> pod observed (see 'alive'/'crashy')
+          None  -> UNKNOWN (kubectl failed, timed out, or no matching pod)
+        Callers MUST treat None as unknown, never as "dead".
+
+        force_refresh=True bypasses the cache entirely — used on the authoritative
+        crash-confirmation path (check_health / detect_crash) so the verdict
+        reflects state AFTER the current request rather than a pre-request
+        snapshot, which would attribute the crash to the wrong PFCP input.
+        """
+        key = nf.upper()
+        now = time.monotonic()
+        if not force_refresh:
+            cached = self._k8s_pod_cache.get(key)
+            if cached is not None and (now - cached[0]) <= self._k8s_cache_ttl:
+                return cached[1]
+        info = self._k8s_pod_info_raw(key)
+        self._k8s_pod_cache[key] = (now, info)
+        return info
+
+    def _k8s_invalidate_cache(self, nf: Optional[str] = None) -> None:
+        """Drop cached pod info so the next probe is fresh (after kill/restart)."""
+        if nf is None:
+            self._k8s_pod_cache.clear()
+        else:
+            self._k8s_pod_cache.pop(nf.upper(), None)
+
+    def _k8s_pod_info_raw(self, nf: str) -> Optional[Dict[str, object]]:
+        """Return status for the pod hosting *nf*, or None when it cannot be found."""
+        nf_up = nf.upper()
+        namespace = self._k8s_namespace_for_nf(nf_up)
+        try:
+            r = self._kubectl('get', 'pods', '-n', namespace, '-o', 'json')
+            if r.returncode != 0:
+                return None
+            doc = json.loads(r.stdout or '{}')
+            items = doc.get('items', [])
+            token = f'free5gc-{nf_up.lower()}'
+            matches = [item for item in items
+                       if token in item.get('metadata', {}).get('name', '').lower()]
+            if not matches:
+                # Fallback for chart/name variations: match the NF token as a full-ish
+                # component in the pod name (e.g. userplane-free5gc-upf-...).
+                needle = nf_up.lower()
+                matches = [item for item in items
+                           if needle in item.get('metadata', {}).get('name', '').lower()]
+            if not matches:
+                return None
+
+            # Prefer a non-terminating Running pod when old/new revisions coexist
+            # during a delete-based restart: the OLD pod is Running+deletionTimestamp
+            # (Terminating) while the NEW one comes up, and selecting the old one
+            # would report alive=False and stall recovery until it fully disappears.
+            item = next(
+                (x for x in matches
+                 if x.get('status', {}).get('phase') == 'Running'
+                 and not x.get('metadata', {}).get('deletionTimestamp')),
+                None,
+            )
+            if item is None:
+                # No healthy Running pod yet (replacement still starting) — fall
+                # back to any Running pod, else the first match.
+                item = next((x for x in matches
+                             if x.get('status', {}).get('phase') == 'Running'),
+                            matches[0])
+            meta = item.get('metadata', {})
+            status = item.get('status', {})
+            statuses = status.get('containerStatuses') or []
+            container_name = None
+            restart_count = 0
+            running = False
+            ready = False
+            waiting_reason = ''
+            last_reason = ''
+            last_exit: Optional[int] = None
+            if statuses:
+                # Prefer a container whose name contains the NF token.
+                cs = next((x for x in statuses
+                           if nf_up.lower() in x.get('name', '').lower()), statuses[0])
+                container_name = cs.get('name')
+                restart_count = int(cs.get('restartCount', 0) or 0)
+                ready = bool(cs.get('ready', False))
+                state = cs.get('state') or {}
+                running = bool(state.get('running'))
+                waiting_reason = (state.get('waiting') or {}).get('reason', '')
+                term = (cs.get('lastState') or {}).get('terminated') or {}
+                last_reason = term.get('reason', '') or ''
+                _ec = term.get('exitCode')
+                last_exit = int(_ec) if isinstance(_ec, int) else None
+
+            # A pod being deleted still reports phase=Running with a live container
+            # for its whole grace period; deletionTimestamp is the reliable "this
+            # pod is going away" signal.  Required so a delete-based restart does
+            # not let _restart_server validate the OLD (terminating) pod as healthy.
+            deleting = meta.get('deletionTimestamp') is not None
+            # alive = actually serving: Running phase, container running, readiness
+            # probe passed, and not being torn down.  Requiring Ready stops
+            # _restart_server from resuming fuzzing against a half-initialised UPF.
+            alive = (status.get('phase') == 'Running'
+                     and running and ready and not deleting)
+            # "crashy" = an OBSERVED abnormal-death signal, distinct from a
+            # transient not-yet-running window.  Only trusted when the container
+            # is not currently running (a container that already recovered is
+            # accounted for by the restartCount delta instead).
+            crashy = (not running) and (
+                waiting_reason in self._K8S_CRASH_REASONS
+                or last_reason in self._K8S_CRASH_REASONS
+                or (last_exit is not None and last_exit != 0)
+            )
+
+            return {
+                'name': meta.get('name'),
+                'uid': meta.get('uid'),
+                'namespace': namespace,
+                'phase': status.get('phase'),
+                'container': container_name,
+                'restart_count': restart_count,
+                'ready': ready,
+                'running': running,
+                'deleting': deleting,
+                'waiting_reason': waiting_reason,
+                'last_terminated_reason': last_reason,
+                'last_exit_code': last_exit,
+                'alive': alive,
+                'crashy': crashy,
+            }
+        except Exception:
+            return None
+
+    def _k8s_alive(self, nf: str, force_refresh: bool = False) -> bool:
+        info = self._k8s_pod_info(nf, force_refresh=force_refresh)
+        if info is None:
+            # UNKNOWN probe (kubectl blip/timeout) — fail OPEN.  A transient
+            # control-plane hiccup must not be mistaken for a dead NF, or every
+            # such blip becomes a phantom crash in the campaign counters.
+            return True
+        if not bool(info.get('alive')):
+            # Pod present but NOT serving yet (Pending / not-Ready / terminating).
+            # Do NOT establish or rebaseline here: a pod that restarts during its
+            # own init (restartCount 0->1) while still not-Ready would otherwise
+            # freeze a baseline of 0, and once it finally goes Ready that init
+            # restart would be mis-attributed to the first fuzz packet. Wait until
+            # the pod is genuinely Running+Ready so the baseline captures the new
+            # pod's SETTLED restartCount.
+            return False
+        # Healthy pod (Running+Ready+not-deleting): establish (or, on pod
+        # recreation, re-establish) the restart baseline here.  This runs during
+        # _restart_server's post-restart check_health loop, BEFORE fuzzing resumes,
+        # so the first post-restart packet is judged against the NEW pod's real,
+        # settled restartCount.  A new uid means a new pod whose counter restarted,
+        # so its current restartCount becomes the baseline.
+        key = nf.upper()
+        current = int(info.get('restart_count', 0))
+        uid = info.get('uid')
+        prev_uid = self._k8s_pod_uid.get(key)
+        if uid is not None and prev_uid is not None and uid != prev_uid:
+            self._k8s_pod_uid[key] = uid
+            self._k8s_restart_baseline[key] = current
+        else:
+            self._k8s_restart_baseline.setdefault(key, current)
+            if uid is not None:
+                self._k8s_pod_uid.setdefault(key, uid)
+        return True
+
+    def _k8s_logs(self, n: int, nf: Optional[str] = None,
+                  since_time: Optional[str] = None,
+                  previous: bool = False) -> List[str]:
+        nf_up = (nf or self._primary_nf).upper()
+        info = self._k8s_pod_info(nf_up)
+        if not info or not info.get('name'):
+            return []
+        args = ['logs', '-n', str(info['namespace']), str(info['name'])]
+        if info.get('container'):
+            args += ['-c', str(info['container'])]
+        if previous:
+            args.append('--previous')
+        if since_time:
+            args.append(f'--since-time={since_time}')
+        else:
+            args += ['--tail', str(n)]
+        try:
+            r = self._kubectl(*args, timeout=5.0)
+            if r.returncode != 0:
+                return []
+            return r.stdout.splitlines()
+        except Exception:
+            return []
 
     # ── Process name lookup ───────────────────────────────────────────────
 
@@ -613,8 +1000,11 @@ class NfMonitor:
         except Exception:
             return False
 
-    def is_alive(self, nf: Optional[str] = None) -> bool:
-        return self._pgrep_alive(nf or self._primary_nf)
+    def is_alive(self, nf: Optional[str] = None, force_refresh: bool = False) -> bool:
+        nf = (nf or self._primary_nf).upper()
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            return self._k8s_alive(nf, force_refresh=force_refresh)
+        return self._pgrep_alive(nf)
 
     # Aliases used by NGAP adapter
     def is_amf_alive(self) -> bool:
@@ -624,8 +1014,54 @@ class NfMonitor:
     def is_nf_alive(self, nf: Optional[str] = None) -> bool:
         return self.is_alive(nf or self._primary_nf)
 
-    def detect_crash(self) -> bool:
-        """True if any monitored NF process has stopped."""
+    def detect_crash(self, force_refresh: bool = False) -> bool:
+        """True if any monitored NF stopped or restarted unexpectedly."""
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            for nf in self._all_nfs:
+                key = nf.upper()
+                info = self._k8s_pod_info(key, force_refresh=force_refresh)
+                if info is None:
+                    # UNKNOWN probe — fail OPEN.  Never turn a kubectl blip into a
+                    # crash; a real crash leaves an observable trace (restartCount
+                    # delta or a crashy container state) that a later probe sees.
+                    continue
+                current = int(info.get('restart_count', 0))
+                uid = info.get('uid')
+                prev_uid = self._k8s_pod_uid.get(key)
+                if uid is not None:
+                    self._k8s_pod_uid[key] = uid
+                if prev_uid is not None and uid is not None and uid != prev_uid:
+                    # Pod recreated: restartCount restarted at 0.  Rebaseline to
+                    # the new pod and do NOT count the recreation as a crash — the
+                    # crash that may have caused it was already observed on the
+                    # previous pod (restartCount delta / crashy) before replacement.
+                    self._k8s_restart_baseline[key] = current
+                    continue
+                previous = self._k8s_restart_baseline.get(key)
+                if previous is None:
+                    # First observation this campaign — establish the baseline and
+                    # attribute nothing: a pod that was already crashed/looping
+                    # before we sent any traffic is a broken testbed, not OUR crash.
+                    self._k8s_restart_baseline[key] = current
+                    continue
+                if current > previous:
+                    # Kubernetes may restart a crashed container so quickly that a
+                    # plain "is it Running?" check misses the crash. A restartCount
+                    # increase is the authoritative, OBSERVED crash signal.
+                    self._k8s_restart_baseline[key] = current
+                    self._k8s_previous_log_nf = key
+                    self._k8s_crash_log_cache = []
+                    self._freeze_k8s_follower_crash_window()   # scope logs to THIS crash
+                    return True
+                # Container observed down with an abnormal-exit reason (e.g.
+                # CrashLoopBackOff, non-zero exit) and not yet restarted — also a
+                # real crash.  Benign Pending/terminating windows are NOT crashy.
+                if info.get('crashy'):
+                    self._k8s_previous_log_nf = key
+                    self._k8s_crash_log_cache = []
+                    self._freeze_k8s_follower_crash_window()   # scope logs to THIS crash
+                    return True
+            return False
         return any(not self.is_alive(nf) for nf in self._all_nfs)
 
     # ── Process termination ───────────────────────────────────────────────
@@ -633,6 +1069,19 @@ class NfMonitor:
     def kill(self, nf: Optional[str] = None,
              grace_seconds: float = 3.0) -> bool:
         nf = (nf or self._primary_nf).upper()
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            info = self._k8s_pod_info(nf)
+            if not info or not info.get('name'):
+                return True
+            try:
+                r = self._kubectl('delete', 'pod', '-n', str(info['namespace']),
+                                  str(info['name']), '--wait=false', timeout=8.0)
+                # The pod we cached is now being torn down; force a fresh probe
+                # next time so we don't read stale "alive" state during the kill.
+                self._k8s_invalidate_cache(nf)
+                return r.returncode == 0
+            except Exception:
+                return False
         if not self.is_alive(nf):
             return True
         proc = self._proc_name(nf)
@@ -692,6 +1141,9 @@ class NfMonitor:
         self._seen_errors.clear()
         self._error_freq.clear()
         self._file_line_coverage.clear()
+        self._k8s_previous_log_nf = None
+        self._k8s_crash_log_cache = []
+        self._k8s_pod_cache.clear()
         # _gcov_line_coverage intentionally NOT cleared here — it is campaign-scoped,
         # not episode-scoped.  Clearing it every episode makes every episode "discover"
         # the same ~576 lines and the campaign total never grows.
@@ -702,6 +1154,10 @@ class NfMonitor:
     def _get_nf_pid(self, nf: Optional[str] = None) -> Optional[int]:
         """Return the PID of the NF process, or None if not running."""
         nf = (nf or self._primary_nf).upper()
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            # Host /proc PIDs are unrelated to container PIDs. Resource monitoring
+            # is disabled for this first Kubernetes backend.
+            return None
         try:
             if self._core == self.FREE5GC and self._bin_dir:
                 bin_path = os.path.join(self._bin_dir, nf.lower())
@@ -775,6 +1231,15 @@ class NfMonitor:
     # ── Log helpers ───────────────────────────────────────────────────────
 
     def _tail_log(self, n: int, log_path: Optional[str] = None) -> List[str]:
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            # If a container restarted, its panic is normally in "kubectl logs
+            # --previous"; use it for crash signatures/stack traces.
+            if self._k8s_previous_log_nf:
+                lines = self._k8s_logs(n, self._k8s_previous_log_nf, previous=True)
+                if lines:
+                    return lines
+            return self._k8s_logs(n, self._primary_nf)
+
         path = log_path or self._log_path
         if not os.path.exists(path):
             return []
@@ -818,6 +1283,10 @@ class NfMonitor:
         return buckets
 
     def snapshot_log_position(self) -> int:
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            # File byte offsets do not exist for kubectl logs. Store an epoch-ns
+            # timestamp; lines_since_snapshot converts it to --since-time.
+            return time.time_ns()
         if not os.path.exists(self._log_path):
             return 0
         try:
@@ -826,6 +1295,18 @@ class NfMonitor:
             return 0
 
     def lines_since_snapshot(self, offset: int) -> List[str]:
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            try:
+                dt = datetime.fromtimestamp(offset / 1_000_000_000,
+                                            tz=timezone.utc)
+                since = dt.isoformat(timespec='microseconds').replace('+00:00', 'Z')
+                previous = self._k8s_previous_log_nf == self._primary_nf
+                lines = self._k8s_logs(10000, self._primary_nf,
+                                       since_time=since, previous=previous)
+                return [l for l in lines if not l.startswith('time="')]
+            except Exception:
+                return []
+
         if not os.path.exists(self._log_path):
             return []
         try:
@@ -842,8 +1323,57 @@ class NfMonitor:
         except OSError:
             return []
 
+    def _freeze_k8s_follower_crash_window(self) -> None:
+        """Freeze the follower's log window for THIS crash, at detection time.
+
+        Window = lines produced since the previous crash's end mark, up to NOW
+        (detection). Called from detect_crash() the instant restartCount++ or a
+        crashy state is observed, so:
+          * detection is always strictly LATER than the -f stream delivering the
+            panic (K8s status propagation is slower than log streaming), so the
+            panic is already in the window;
+          * the window END is fixed at detection, excluding any secondary gtp5g
+            crash that follows, and the cursor advances past it so the NEXT crash
+            starts a fresh window — no earlier signature can leak forward.
+        A non-empty window is authoritative (panic or not → honest 'unknown',
+        never a stale one). An empty window (follower not attached / quiet) leaves
+        the cache empty so _k8s_crash_lines() falls back to kubectl.
+        """
+        if self._k8s_follower is None:
+            return
+        end_mark = self._k8s_follower.mark()
+        lines = self._k8s_follower.snapshot_since(self._k8s_follower_mark)
+        self._k8s_follower_mark = end_mark
+        if lines:
+            self._k8s_crash_log_cache = lines
+
+    def _k8s_crash_lines(self, n: int = 4000) -> List[str]:
+        """Logs to scan for THIS crash's signature on free5GC/K8s.
+
+        Normally returns the window frozen at detection by
+        _freeze_k8s_follower_crash_window() (shared by get_crash_signature and
+        get_stack_trace). The kubectl --previous/current fetch below is used ONLY
+        when the follower was unavailable (never attached, or its window was
+        empty) — best effort.
+        """
+        if self._k8s_crash_log_cache:
+            return self._k8s_crash_log_cache          # frozen for this crash
+
+        nf = self._k8s_previous_log_nf or self._primary_nf
+        previous_lines = self._k8s_logs(n, nf, previous=True)
+        current_lines  = self._k8s_logs(n, nf, previous=False)
+        for candidate in (previous_lines, current_lines):
+            if candidate and self.detect_panic_in_lines(candidate):
+                self._k8s_crash_log_cache = candidate
+                return candidate
+        self._k8s_crash_log_cache = previous_lines + current_lines
+        return self._k8s_crash_log_cache
+
     def get_crash_signature(self, n: int = 150) -> str:
-        for line in reversed(self._tail_log(n)):
+        lines = (self._k8s_crash_lines()
+                 if self._core == self.FREE5GC and self._runtime == 'k8s'
+                 else self._tail_log(n))
+        for line in reversed(lines):
             clean = _ANSI_ESC.sub('', line)
             if self._fatal_skip.search(clean):
                 continue
@@ -883,8 +1413,11 @@ class NfMonitor:
         else:
             fatal_kw = ('[FATA]', '[ERRO]', 'panic:', 'runtime error:',
                         'goroutine', 'SIGSEGV', 'SIGABRT')
+        src = (self._k8s_crash_lines()
+               if self._core == self.FREE5GC and self._runtime == 'k8s'
+               else self._tail_log(n))
         lines = []
-        for line in self._tail_log(n):
+        for line in src:
             clean = _ANSI_ESC.sub('', line)
             if any(k in clean for k in fatal_kw):
                 lines.append(clean.strip())
@@ -1145,8 +1678,9 @@ class NfMonitor:
                          stays current even on skipped lcov steps).
             wait_ms:     Milliseconds to wait after dump before reading .gcda files.
             eval_every:  Run the expensive lcov capture only every N calls.
-                         On skipped calls SIGUSR2 is still sent so .gcda accumulates,
-                         but lcov is not invoked.  Use 5–10 to reduce overhead ~5–10×
+                         On skipped calls neither SIGUSR2 nor lcov is invoked.  Coverage
+                         counters remain in memory and are dumped on the next evaluated
+                         step.  Use 5–10 to reduce overhead ~5–10×
                          with minimal loss of signal resolution.
         """
         if not self._gcov_gcda_dir or not self._gcov_src_dir:
@@ -1269,6 +1803,8 @@ class NfMonitor:
         (started via sudo), so a same-user os.kill may be denied — fall back to
         passwordless `sudo -n kill`.
         """
+        if self._core == self.FREE5GC and self._runtime == 'k8s':
+            return False
         import signal as _signal
         nf = (nf or self._primary_nf).lower()
         proc = f'{nf}_cover'

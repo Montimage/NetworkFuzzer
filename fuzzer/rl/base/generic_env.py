@@ -246,6 +246,13 @@ class GenericFuzzEnv(gym.Env):
         # lines linger in the tail window is counted/saved once, not farmed.
         self._seen_panic_sigs: Set[str] = set()
 
+        # Optional adapter-owned runtime state.  GTP-U/PFCP use this hook to
+        # create their PFCP association/session and obtain a live TEID before the
+        # action space and default semantic fields are built.  Guarded by hasattr
+        # so all other adapters (DICOM/SBI/NGAP/NAS/ella) are unaffected.
+        if self.target_host and hasattr(self.adapter, "prepare_runtime_state"):
+            self.adapter.prepare_runtime_state()
+
         # Build action space based on mode
         self._build_action_space()
 
@@ -796,9 +803,30 @@ class GenericFuzzEnv(gym.Env):
                     message_type=real_type, fields=fuzz_fields, payloads=fuzz_payloads)
             return (orig_type, real_type, message) if message else None
 
-        # built_messages: list of (orig_type, real_type, bytes)
-        built_messages: List[Tuple[str, str, bytes]] = []
+        # Defer state-dependent messages (e.g. PFCP) until previous responses
+        # have been parsed, so sequence numbers / F-SEIDs are correct in
+        # transmission order.  Adapters without the optional is_state_dependent
+        # hook retain the original upfront-building behaviour.
+        is_state_dep = getattr(self.adapter, 'is_state_dependent', None)
+
+        # built_messages: list of (orig_type, real_type, bytes_or_None)
+        built_messages: List[Tuple[str, str, Optional[bytes]]] = []
+        deferred: Dict[int, Tuple[str, Dict[str, Any], Dict[str, bytes]]] = {}
+        defer_rest = False
         for msg_type in message_types:
+            if msg_type.startswith('__baseline__:'):
+                real_type = msg_type[len('__baseline__:'):]
+            else:
+                real_type = msg_type
+            if defer_rest or (is_state_dep and is_state_dep(real_type)):
+                defer_rest = True
+                if msg_type.startswith('__baseline__:'):
+                    build_fields, build_payloads = baseline_fields, {}
+                else:
+                    build_fields, build_payloads = fuzz_fields, fuzz_payloads
+                deferred[len(built_messages)] = (msg_type, build_fields, build_payloads)
+                built_messages.append((msg_type, real_type, None))
+                continue
             step = _build_step(msg_type)
             if step:
                 built_messages.append(step)
@@ -808,7 +836,8 @@ class GenericFuzzEnv(gym.Env):
         self._prev_action_record = self._last_action_record
         self._last_action_record = {
             "fields": dict(self.current_fields),
-            "messages": [(rt, data.hex()) for _ot, rt, data in built_messages],
+            "messages": [(rt, data.hex() if data is not None else None)
+                         for _ot, rt, data in built_messages],
         }
 
         # Per-step state tokens accumulate into a trajectory for the
@@ -914,21 +943,7 @@ class GenericFuzzEnv(gym.Env):
             fuzz_idx = len(built_messages) - 1
             for step_i, (orig_type, msg_type, message) in enumerate(built_messages):
                 is_setup = step_i < fuzz_idx and len(built_messages) > 1
-
-                # Lazy id propagation: for multi-step sequences, if an earlier
-                # create captured a real resource id (into fuzz_fields), rebuild
-                # this step now so its path resolves to the real resource rather
-                # than the synthetic id baked in at up-front build time.  Only
-                # fuzz-field steps (the fuzz target and 'fuzz:'-origin setups)
-                # consume __location_id__; baseline steps are left untouched.
-                if (lazy and step_i > 0
-                        and not orig_type.startswith('__baseline__:')
-                        and fuzz_fields.get('__location_id__')):
-                    rebuilt = self.adapter.build_message(
-                        message_type=msg_type, fields=fuzz_fields,
-                        payloads=fuzz_payloads)
-                    if rebuilt:
-                        message = rebuilt
+                deferred_here = step_i in deferred
 
                 # HTTP/2 uses one request per connection (include_preface=True on
                 # every build_message).  Sending a second preface on an established
@@ -948,6 +963,77 @@ class GenericFuzzEnv(gym.Env):
                         logger.debug("Scenario reconnect failed at step %d: %s", step_i, e)
                         break
 
+                # Deferred (state-dependent) build: construct the message now,
+                # after reconnect and after prior responses have updated the
+                # adapter's state (e.g. PFCP: UPF F-SEID from the Establishment
+                # Response).  Only populated for adapters with is_state_dependent.
+                if deferred_here:
+                    _deferred_orig, build_fields, build_payloads = deferred[step_i]
+                    message = self.adapter.build_message(
+                        message_type=msg_type,
+                        fields=build_fields,
+                        payloads=build_payloads,
+                    )
+                    if not message:
+                        logger.debug("Deferred build empty for %s — skipping", msg_type)
+                        continue
+
+                # Lazy id propagation: for multi-step sequences, if an earlier
+                # create captured a real resource id (into fuzz_fields), rebuild
+                # this step now so its path resolves to the real resource rather
+                # than the synthetic id baked in at up-front build time.  Only
+                # fuzz-field steps (the fuzz target and 'fuzz:'-origin setups)
+                # consume __location_id__; baseline steps are left untouched.
+                if (lazy and step_i > 0 and not deferred_here
+                        and not orig_type.startswith('__baseline__:')
+                        and fuzz_fields.get('__location_id__')):
+                    rebuilt = self.adapter.build_message(
+                        message_type=msg_type, fields=fuzz_fields,
+                        payloads=fuzz_payloads)
+                    if rebuilt:
+                        message = rebuilt
+
+                # Optional per-message kernel-event cursor (GTP-U/free5GC/k8s
+                # only).  Adapters without a live _dmesg_monitor do nothing.
+                _kernel_begin = getattr(self.adapter, 'begin_kernel_observation', None)
+                _kernel_end = getattr(self.adapter, 'end_kernel_observation', None)
+                _kernel_pending = False
+                if (getattr(self.adapter, '_dmesg_monitor', None) is not None
+                        and callable(_kernel_begin)):
+                    try:
+                        _kernel_begin(message)
+                        _kernel_pending = True
+                    except Exception as exc:
+                        logger.warning('Passive kernel snapshot failed: %s', exc)
+
+                def _finish_kernel_observation(response_label):
+                    nonlocal _kernel_pending
+                    if not _kernel_pending or not callable(_kernel_end):
+                        return
+                    _kernel_pending = False
+                    try:
+                        result = _kernel_end(
+                            message, step=self._total_steps + 1,
+                            episode=getattr(self, '_episode_count', 0),
+                            message_index=step_i, is_setup=is_setup,
+                            response=response_label, message_type=msg_type,
+                            action_id=(self._last_action_record or {}).get('action_id', 0),
+                        )
+                        if result is not None:
+                            if (info['responses'] and
+                                    info['responses'][-1].get('message') == msg_type):
+                                info['responses'][-1]['kernel'] = result
+                            if not is_setup:
+                                info['kernel'] = result
+                    except Exception as exc:
+                        logger.warning('Passive kernel event collection failed: %s', exc)
+
+                # Optional, adapter-specific passive forwarding observer (GTP-U).
+                # No behaviour change for adapters without these hooks.
+                begin_forwarding = getattr(self.adapter, 'begin_forwarding_observation', None)
+                if callable(begin_forwarding):
+                    begin_forwarding(message)
+
                 # Snapshot log position before the request so compute_reward
                 # only scores log lines produced by THIS request (no lag).
                 log_snap = (self.adapter.pre_request_snapshot()
@@ -957,18 +1043,42 @@ class GenericFuzzEnv(gym.Env):
                 try:
                     self._sock_send(sock, message, conn_params)
 
-                    resp_data = self.adapter.recv_data(sock, timeout=self.recv_timeout)
+                    # Optional request-aware receive hook (PFCP/N4): discard
+                    # unsolicited/late datagrams until the reply matches this
+                    # request's PFCP type and 24-bit sequence number.  Other
+                    # protocols keep their original receive behaviour.
+                    recv_for_request = getattr(self.adapter, 'recv_response_for_request', None)
+                    if callable(recv_for_request):
+                        resp_data = recv_for_request(
+                            sock, request=message, timeout=self.recv_timeout)
+                    else:
+                        resp_data = self.adapter.recv_data(sock, timeout=self.recv_timeout)
                     t_end = time.monotonic()
                     resp_time = (t_end - t_start) * 1000
 
+                    # GTP-U over free5GC/k8s: an empty datagram is a meaningful
+                    # (silent-drop) response, parsed by the adapter rather than
+                    # treated as a closed connection.
+                    _free5gc_k8s_gtpu = (
+                        conn_params.get('socket_type') == 'udp'
+                        and getattr(self.adapter, 'protocol_name', None) == 'gtpu'
+                        and getattr(getattr(self.adapter, '_monitor', None),
+                                    '_core', None) == 'free5gc'
+                        and getattr(getattr(self.adapter, '_monitor', None),
+                                    '_runtime', None) == 'k8s'
+                    )
+
                     if not resp_data:
-                        parsed = {"type": "closed", "success": False}
-                        # Server closed the connection — invalidate persistent socket
-                        if self.persistent_conn:
-                            self._close_sock(sock)
-                            self._sock = None
-                            self._association_ready = False
-                            sock = None
+                        if _free5gc_k8s_gtpu:
+                            parsed = self.adapter.parse_response(resp_data)
+                        else:
+                            parsed = {"type": "closed", "success": False}
+                            # Server closed the connection — invalidate persistent socket
+                            if self.persistent_conn:
+                                self._close_sock(sock)
+                                self._sock = None
+                                self._association_ready = False
+                                sock = None
                     else:
                         parsed = self.adapter.parse_response(resp_data)
 
@@ -980,6 +1090,23 @@ class GenericFuzzEnv(gym.Env):
                     })
                     info["response"] = rtype
                     info["response_time_ms"] = resp_time
+
+                    # Optional passive forwarding observation (GTP-U): the UPF may
+                    # forward a G-PDU to the FAR peer's separate UDP/2152, which is
+                    # independent of the request/response socket.
+                    end_forwarding = getattr(self.adapter, 'end_forwarding_observation', None)
+                    if callable(end_forwarding):
+                        fwd_observed = end_forwarding(message)
+                        if fwd_observed is not None:
+                            info["responses"][-1]["forwarding_observed"] = fwd_observed
+                            if not is_setup:
+                                info["forwarding_observed"] = fwd_observed
+                                self.counters["gtpu_forward_checked"] = (
+                                    self.counters.get("gtpu_forward_checked", 0) + 1)
+                                if fwd_observed:
+                                    self.counters["gtpu_forward_observed"] = (
+                                        self.counters.get("gtpu_forward_observed", 0) + 1)
+                    _finish_kernel_observation(rtype)
 
                     # Capture the real resource id from a create so the next
                     # step's path targets the resource that was just created.
@@ -1023,6 +1150,39 @@ class GenericFuzzEnv(gym.Env):
                             reward_kwargs['log_snapshot'] = log_snap
                         reward = self.adapter.compute_reward(**reward_kwargs)
                         total_reward += reward
+
+                        # Process-death crash promotion (UDP path: PFCP/GTP-U).
+                        # These adapters confirm NF process death inside
+                        # compute_reward (UDP silence alone is never a crash) and
+                        # cache it in _crash_this_step, deliberately returning 0
+                        # reward so the env owns the counted-crash bookkeeping.
+                        # The UDP flow has no connect/reset exception to drive
+                        # _check_server_state, so promote it here: count, award,
+                        # save a deduped corpus, and restart so the adapter's
+                        # PFCP association/TEID is rebuilt before fuzzing resumes.
+                        if (getattr(self.adapter, '_crash_this_step', False)
+                                and not self._server_known_down):
+                            info["crash"] = True
+                            info["crash_type"] = "process_death"
+                            self.counters["crashes"] += 1
+                            total_reward += 200.0
+                            self._server_known_down = True
+                            logger.warning(
+                                "SERVER CRASH CONFIRMED (process death) on "
+                                "action '%s'", msg_type)
+                            self._save_crash_corpus(
+                                info,
+                                trigger=self._last_action_record,
+                                detection=self._last_action_record,
+                            )
+                            if self.persistent_conn:
+                                self._close_sock(sock)
+                                self._sock = None
+                                self._association_ready = False
+                                sock = None
+                            if self._restart_cmd:
+                                self._restart_server()
+                            break
 
                         if parsed.get("success"):
                             self.counters["successes"] += 1
@@ -1186,10 +1346,17 @@ class GenericFuzzEnv(gym.Env):
                 # Bind to a fixed local port so all packets from this fuzzer
                 # appear as the same UDP peer — prevents PFCP/GTP-U node pool
                 # exhaustion when the target tracks peers by (IP, port).
+                # Honour udp_local_addr when the adapter supplies one (e.g. PFCP
+                # announces a CP F-SEID/Node ID address): on a single-host core
+                # the real SMF/UPF already own 0.0.0.0:8805, so binding ('',8805)
+                # fails with EADDRINUSE. Binding the adapter's own loopback IP
+                # avoids the collision and makes the source match the announced
+                # Node ID. Empty/None → bind all interfaces (prior behaviour).
+                local_addr = conn_params.get('udp_local_addr') or ''
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if hasattr(socket, 'SO_REUSEPORT'):
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                sock.bind(('', local_port))
+                sock.bind((local_addr, local_port))
             return sock
         elif sock_type == 'sctp':
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, _IPPROTO_SCTP)
@@ -1702,16 +1869,30 @@ class GenericFuzzEnv(gym.Env):
             return
 
         logger.info("Waiting for server to come back up…")
-        for _ in range(30):
+        # A slow restart (e.g. Kubernetes with static-IP Multus, where the
+        # replacement UPF pod cannot bind N3/N4/N6 until the old pod releases
+        # them) may need a larger ceiling.  Configurable via
+        # RESTART_HEALTH_TIMEOUT; default 45s keeps the historical behaviour.
+        _health_timeout = float(os.environ.get("RESTART_HEALTH_TIMEOUT", "45"))
+        for _ in range(max(1, int(_health_timeout / 1.5))):
             time.sleep(1.5)
             if self.adapter.check_health(self.target_host, self.target_port, timeout=2.0).is_healthy:
-                logger.info("Server healthy after restart.")
+                # Some protocol adapters own runtime state inside the target.
+                # Example: GTP-U needs its PFCP-created PDR/F-TEID recreated
+                # because an UPF restart discards every session/TEID.
+                if hasattr(self.adapter, "on_target_restart"):
+                    try:
+                        self.adapter.on_target_restart()
+                    except Exception as e:
+                        logger.warning("Target is up but adapter state restore failed: %s", e)
+                        continue
                 # Notify adapter so it can reset any auth state that depends on
                 # the server's restart (e.g. JWT signing-secret rotation).
                 if hasattr(self.adapter, 'notify_server_restarted'):
                     self.adapter.notify_server_restarted()
+                logger.info("Server healthy after restart.")
                 return
-        logger.warning("Server did not become healthy within 45s after restart.")
+        logger.warning("Server did not become healthy within %.0fs after restart.", _health_timeout)
 
     def _do_ng_setup(self, sock: socket.socket, conn_params: dict):
         """Send a valid NGSetup on a freshly-connected persistent socket.
@@ -1904,3 +2085,10 @@ class GenericFuzzEnv(gym.Env):
         if self._sock is not None:
             self._close_sock(self._sock)
             self._sock = None
+        # Adapter-owned auxiliary state (e.g. GTP-U/PFCP baseline session).
+        # Guarded so adapters without a close hook are unaffected.
+        if hasattr(self.adapter, "close"):
+            try:
+                self.adapter.close()
+            except Exception as e:
+                logger.debug("Adapter close hook failed: %s", e)
