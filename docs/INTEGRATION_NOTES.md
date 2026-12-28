@@ -55,14 +55,21 @@ Run on a box with open5GS v2.7.7 up and a Python 3.9+ fuzzer venv active
 CORE=open5gs TIMESTEPS=20000 ./scripts/fuzz_amf.sh
 
 # 2) PFCP — new stateful hooks (UPF N4, UDP 8805)
+#    --pfcp-cp-ip is the fuzzer's OWN loopback (fake SMF). It MUST differ from the
+#    real SMF/UPF (127.0.0.4 / 127.0.0.7), which already own :8805 — otherwise the
+#    source bind collides (EADDRINUSE) and no datagram is sent. 127.0.0.250 works.
 python3 -m fuzzer.rl.train_protocol --protocol pfcp --core open5gs \
-  --target-host 127.0.0.7 --target-port 8805 --timesteps 20000 \
+  --target-host 127.0.0.7 --target-port 8805 --pfcp-cp-ip 127.0.0.250 \
+  --timesteps 20000 \
   --restart-cmd 'sudo ./scripts/open5gs.sh restart v2.7.7'
 
 # 3) GTP-U — data plane + auto PFCP provisioning (UPF N3, UDP 2152)
+#    NOTE: --gtpu-observe-forwarding is free5gc-k8s only (it raises on open5gs);
+#    omit it here. Also pass --pfcp-cp-ip for a loopback NOT already bound by the
+#    real SMF/UPF (e.g. 127.0.0.6, the default) so the fuzzer's PFCP source does
+#    not collide on :8805.
 python3 -m fuzzer.rl.train_protocol --protocol gtpu --core open5gs \
   --target-host 127.0.0.7 --target-port 2152 --timesteps 20000 \
-  --gtpu-observe-forwarding \
   --restart-cmd 'sudo ./scripts/open5gs.sh restart v2.7.7'
 ```
 

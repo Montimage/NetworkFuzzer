@@ -1151,6 +1151,39 @@ class GenericFuzzEnv(gym.Env):
                         reward = self.adapter.compute_reward(**reward_kwargs)
                         total_reward += reward
 
+                        # Process-death crash promotion (UDP path: PFCP/GTP-U).
+                        # These adapters confirm NF process death inside
+                        # compute_reward (UDP silence alone is never a crash) and
+                        # cache it in _crash_this_step, deliberately returning 0
+                        # reward so the env owns the counted-crash bookkeeping.
+                        # The UDP flow has no connect/reset exception to drive
+                        # _check_server_state, so promote it here: count, award,
+                        # save a deduped corpus, and restart so the adapter's
+                        # PFCP association/TEID is rebuilt before fuzzing resumes.
+                        if (getattr(self.adapter, '_crash_this_step', False)
+                                and not self._server_known_down):
+                            info["crash"] = True
+                            info["crash_type"] = "process_death"
+                            self.counters["crashes"] += 1
+                            total_reward += 200.0
+                            self._server_known_down = True
+                            logger.warning(
+                                "SERVER CRASH CONFIRMED (process death) on "
+                                "action '%s'", msg_type)
+                            self._save_crash_corpus(
+                                info,
+                                trigger=self._last_action_record,
+                                detection=self._last_action_record,
+                            )
+                            if self.persistent_conn:
+                                self._close_sock(sock)
+                                self._sock = None
+                                self._association_ready = False
+                                sock = None
+                            if self._restart_cmd:
+                                self._restart_server()
+                            break
+
                         if parsed.get("success"):
                             self.counters["successes"] += 1
 
