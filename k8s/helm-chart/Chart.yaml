@@ -1,0 +1,20 @@
+apiVersion: v2
+name: networkfuzzer
+description: >-
+  RL and rule-based network protocol fuzzer. One chart deploys fuzzing for
+  DICOM and 5G core interfaces (SBI, NGAP, PFCP, GTP-U, NAS, ella-core API).
+type: application
+version: 0.1.0
+appVersion: "latest"
+home: https://github.com/Montimage/NetworkFuzzer
+sources:
+  - https://github.com/Montimage/NetworkFuzzer
+maintainers:
+  - name: Montimage
+    url: https://www.montimage.eu
+keywords:
+  - fuzzing
+  - security
+  - 5g
+  - dicom
+  - reinforcement-learning

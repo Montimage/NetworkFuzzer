@@ -1,0 +1,86 @@
+{{- if .Values.networkfuzzer.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: networkfuzzer-config
+  labels:
+    app: networkfuzzer
+data:
+  # Consumed by docker-entrypoint.sh to pick the engine + protocol at startup.
+  ALGO:           {{ .Values.networkfuzzer.config.algo | quote }}
+  PROTOCOL:       {{ .Values.networkfuzzer.config.protocol | quote }}
+  TARGET_HOST:    {{ .Values.networkfuzzer.config.targetHost | quote }}
+  TARGET_PORT:    {{ .Values.networkfuzzer.config.targetPort | quote }}
+  CORE:           {{ .Values.networkfuzzer.config.core | quote }}
+  FUZZ_MODE:      {{ .Values.networkfuzzer.config.fuzzMode | quote }}
+  FUZZ_TIMESTEPS: {{ .Values.networkfuzzer.config.fuzzTimesteps | quote }}
+  FUZZ_SCENARIO:  {{ .Values.networkfuzzer.config.fuzzScenario | quote }}
+  FUZZ_API:       {{ .Values.networkfuzzer.config.fuzzApi | quote }}
+  CALLED_AE:      {{ .Values.networkfuzzer.config.calledAe | quote }}
+  CALLING_AE:     {{ .Values.networkfuzzer.config.callingAe | quote }}
+  SEED_PCAP:      {{ .Values.networkfuzzer.config.seedPcap | quote }}
+  NIC:            {{ .Values.networkfuzzer.config.nic | quote }}
+  EXTRA_ARGS:     {{ .Values.networkfuzzer.config.extraArgs | quote }}
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: networkfuzzer-data-pvc
+  labels:
+    app: networkfuzzer
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.networkfuzzer.storage.size }}
+  {{- if .Values.networkfuzzer.storage.storageClass }}
+  storageClassName: {{ .Values.networkfuzzer.storage.storageClass }}
+  {{- end }}
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: networkfuzzer
+  labels:
+    app: networkfuzzer
+spec:
+  replicas: {{ .Values.networkfuzzer.replicaCount }}
+  selector:
+    matchLabels:
+      app: networkfuzzer
+  template:
+    metadata:
+      labels:
+        app: networkfuzzer
+    spec:
+      {{- if .Values.nodeSelector.enabled }}
+      nodeSelector:
+        kubernetes.io/hostname: {{ .Values.nodeSelector.hostname }}
+      {{- end }}
+      containers:
+      - name: networkfuzzer
+        image: "{{ .Values.networkfuzzer.image.repository }}:{{ .Values.networkfuzzer.image.tag }}"
+        imagePullPolicy: {{ .Values.networkfuzzer.image.pullPolicy }}
+        # The image ENTRYPOINT (docker-entrypoint.sh) dispatches RL/rule/idle
+        # from the ConfigMap env below — no command override needed.
+        securityContext:
+          {{- toYaml .Values.securityContext | nindent 10 }}
+        envFrom:
+        - configMapRef:
+            name: networkfuzzer-config
+        {{- with .Values.networkfuzzer.resources }}
+        resources:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        volumeMounts:
+        - name: fuzzer-data
+          mountPath: /opt/mmt/networkfuzzer/fuzzer/data
+      volumes:
+      - name: fuzzer-data
+        persistentVolumeClaim:
+          claimName: networkfuzzer-data-pvc
+{{- end }}
