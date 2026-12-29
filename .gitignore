@@ -218,3 +218,10 @@ fuzzer/data/pcap_output/
 fuzzer/data/training_data/
 fuzzer/logs/
 venv/
+
+# Local runtime artifacts (worktree)
+/venv
+/networkfuzzer
+fuzzer/data/crashes/
+fuzzer/data/dashboard/
+fuzzer/data/spec_probe_*.json
