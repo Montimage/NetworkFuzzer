@@ -138,6 +138,47 @@ another terminal:
 python -m fuzzer.dashboard.viewer fuzzer/data/dashboard/<protocol>-<port>.json
 ```
 
+## MCP server (AI agent integration)
+
+NetworkFuzzer ships a [Model Context Protocol](https://modelcontextprotocol.io)
+server so an AI agent (Claude Desktop/Code, …) can drive fuzzing in natural
+language.
+
+### Setup
+
+```bash
+pip install -r requirements.txt            # includes the `mcp` package
+NETWORKFUZZER_PYTHON=$(pwd)/venv/bin/python3 bash scripts/setup_mcp.sh
+```
+
+### Tools
+
+| Tool | Purpose |
+|---|---|
+| `networkfuzzer_list_protocols` | list RL protocols + fuzzing modes |
+| `networkfuzzer_fuzz` | start RL fuzzing (DICOM/5G) as a background job |
+| `networkfuzzer_job_status` / `networkfuzzer_jobs` / `networkfuzzer_stop` | poll / list / stop fuzz jobs |
+| `networkfuzzer_results` | read a run's crashes / hangs / coverage |
+| `networkfuzzer_replay` | rule-based pcap replay (needs root) |
+| `networkfuzzer_generate_rule` | LLM rule generation (needs `OPENAI_API_KEY`) |
+| `networkfuzzer_compile_rule` | compile an XML rule → `.so` |
+| `networkfuzzer_list_attributes` | list MMT protocol fields (for rule authoring) |
+
+### Example prompts
+
+> *"Fuzz DICOM on 127.0.0.1:4242 in session mode, then tell me if it crashed."*
+> *"Fuzz the open5GS UPF (pfcp, 127.0.0.7) and poll the job."*
+> *"List dicom attributes, generate a rule that fuzzes oversized Calling AE titles, compile it, then replay a pcap through it."*
+
+The agent maps each request to a tool from the tool **descriptions** the server
+advertises (name + docstring + parameter schema) and fills the arguments — e.g.
+*"list dicom attributes"* → `networkfuzzer_list_attributes(protocol="dicom")`.
+
+Notes:
+- RL fuzzing needs a live target and runs as a background job (poll with `networkfuzzer_job_status`).
+- Rule-based `replay` injects on a NIC, so run the client/server with **root**.
+- `networkfuzzer_generate_rule` needs `OPENAI_API_KEY` and the `utils/llm_rule_gen` deps.
+
 ## Target under test
 
 For 5G, `scripts/open5gs.sh` clones, builds and runs an open5GS core locally,

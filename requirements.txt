@@ -22,3 +22,6 @@ pyyaml
 
 # OpenAI API
 openai>=1.57.4
+
+# MCP server (fuzzer/mcp)
+mcp
