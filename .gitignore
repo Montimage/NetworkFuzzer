@@ -228,3 +228,7 @@ fuzzer/data/spec_probe_*.json
 
 # Rule-based replay output artifact (regenerated each run)
 pcap/dump.pcap
+
+# MCP user-local generated config
+.mcp.json
+scripts/run_mcp_server.sh
