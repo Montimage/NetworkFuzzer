@@ -257,6 +257,45 @@ class FuzzerRunner:
     def list_fuzz_modes(self) -> list[str]:
         return list(FUZZ_MODES)
 
+    # -- Rule authoring (rule-based path): generate → compile → (replay) -----
+    def run_generate_rule(self, prompt: str, save: bool = True,
+                          output_file: Optional[str] = None,
+                          model: Optional[str] = None, timeout: int = 180) -> RunResult:
+        """Generate an MMT fuzzing/detection rule from a natural-language prompt
+        via the LLM rule generator (`networkfuzzer generate`). Needs OPENAI_API_KEY
+        in the environment and the utils/llm_rule_gen deps installed."""
+        cmd = [self.networkfuzzer_bin, "generate"]
+        if model:
+            cmd += ["-m", model]
+        if output_file:
+            cmd += ["-o", output_file]   # implies save to rules/
+        elif save:
+            cmd += ["-s"]
+        cmd += [prompt]
+        return self._run(cmd, timeout=timeout)
+
+    def list_attributes(self, protocol: Optional[str] = None,
+                        timeout: int = 30) -> dict:
+        """List MMT protocols (and, when `protocol` is given, that protocol's
+        attributes) — the fields a rule can reference. The raw `list` output is
+        ~8k lines, so this returns protocol names by default and filters to one
+        protocol's attribute block on request."""
+        res = self._run([self.networkfuzzer_bin, "list"], timeout=timeout)
+        if not res.success:
+            return {"error": res.stderr.strip() or "list command failed"}
+        lines = res.stdout.splitlines()
+        if not protocol:
+            protos = [ln.strip() for ln in lines if ln.startswith("Protocol id")]
+            return {"protocols": protos, "count": len(protos)}
+        block, capture = [], False
+        for ln in lines:
+            if ln.startswith("Protocol id"):
+                capture = protocol.lower() in ln.lower()
+            if capture:
+                block.append(ln.rstrip())
+        return {"protocol": protocol, "attributes": block,
+                "found": bool(block)}
+
     def read_stats(self, stats_file: str) -> dict:
         """Read a dashboard stats.json (written by RL/rule runs) into a dict."""
         try:

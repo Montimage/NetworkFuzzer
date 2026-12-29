@@ -196,6 +196,60 @@ def networkfuzzer_results(stats_file: str) -> str:
     return json.dumps(summary, indent=2)
 
 
+# ---------------------------------------------------------------------------
+# Rule authoring (rule-based path): generate -> compile -> replay
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def networkfuzzer_generate_rule(
+    prompt: str,
+    save: bool = True,
+    output_file: Optional[str] = None,
+    model: Optional[str] = None,
+) -> str:
+    """Generate an MMT fuzzing/detection rule (XML) from a natural-language prompt
+    using the LLM rule generator.
+
+    Produces a rule you can then compile (networkfuzzer_compile_rule) and use in
+    rule-based replay. Requires OPENAI_API_KEY in the server environment and the
+    utils/llm_rule_gen dependencies installed.
+
+    Args:
+        prompt: what the rule should do, e.g. "fuzz oversized Calling AE Titles".
+        save: save the generated rule under rules/ (default True).
+        output_file: specific output filename under rules/ (implies save).
+        model: OpenAI model (default gpt-4).
+    """
+    result = runner.run_generate_rule(
+        prompt=prompt, save=save, output_file=output_file, model=model)
+    return result.summary()
+
+
+@mcp.tool()
+def networkfuzzer_compile_rule(xml_path: str, output_so: Optional[str] = None) -> str:
+    """Compile an MMT XML rule into a loadable .so plugin for the rule-based engine.
+
+    Args:
+        xml_path: path to the rule .xml (e.g. one from networkfuzzer_generate_rule).
+        output_so: output .so path (default: same name/dir as the .xml).
+    """
+    if not os.path.isfile(xml_path):
+        return f"ERROR: rule XML not found: {xml_path}"
+    result = runner.run_compile(input_xml=xml_path, output_so=output_so)
+    return result.summary()
+
+
+@mcp.tool()
+def networkfuzzer_list_attributes(protocol: Optional[str] = None) -> str:
+    """List protocol fields a rule can reference (from the MMT engine).
+
+    With no argument, returns the list of known protocols. Pass a protocol name
+    (e.g. 'dicom', 'ngap', 'pfcp', 'gtp') to get that protocol's attributes —
+    useful context when writing or generating rules.
+    """
+    return json.dumps(runner.list_attributes(protocol=protocol), indent=2)
+
+
 def main():
     mcp.run()
 
