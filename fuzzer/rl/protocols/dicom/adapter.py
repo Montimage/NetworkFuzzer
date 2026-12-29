@@ -380,8 +380,12 @@ class DicomAdapter(ProtocolAdapter):
             called = called.encode()
         if isinstance(calling, str):
             calling = calling.encode()
-        called = called.ljust(16)[:16]
-        calling = calling.ljust(16)[:16]
+        # Pad short AE titles to the 16-byte field; do NOT truncate oversized
+        # ones — sending >16 bytes is a deliberate fuzz case (CVE-2015-8979).
+        # The PDU length field below is computed from the actual bytes, so an
+        # oversized title yields a structurally-consistent (but malformed) PDU.
+        called = called.ljust(16)
+        calling = calling.ljust(16)
 
         # Protocol version
         proto_ver = 1
@@ -558,7 +562,7 @@ class DicomAdapter(ProtocolAdapter):
         dest_ae = payloads.get("called_ae", self.called_ae)
         if isinstance(dest_ae, str):
             dest_ae = dest_ae.encode()
-        dest_ae = dest_ae.ljust(16)[:16]
+        dest_ae = dest_ae.ljust(16)   # no truncation: allow oversized dest AE for fuzzing
         elem_0600 = struct.pack('<HH I', 0x0000, 0x0600, len(dest_ae)) + dest_ae  # Move Destination
 
         command_set = self._build_dimse_command(sop_class, 0x0021, msg_id, 0x0102,
@@ -658,8 +662,12 @@ class DicomAdapter(ProtocolAdapter):
             called = called.encode()
         if isinstance(calling, str):
             calling = calling.encode()
-        called = called.ljust(16)[:16]
-        calling = calling.ljust(16)[:16]
+        # Pad short AE titles to the 16-byte field; do NOT truncate oversized
+        # ones — sending >16 bytes is a deliberate fuzz case (CVE-2015-8979).
+        # The PDU length field below is computed from the actual bytes, so an
+        # oversized title yields a structurally-consistent (but malformed) PDU.
+        called = called.ljust(16)
+        calling = calling.ljust(16)
 
         app_ctx_uid = b'1.2.840.10008.3.1.1.1'
         app_ctx = struct.pack('>BBH', 0x10, 0, len(app_ctx_uid)) + app_ctx_uid
@@ -757,7 +765,7 @@ class DicomAdapter(ProtocolAdapter):
         dest_ae = payloads.get("called_ae", self.called_ae)
         if isinstance(dest_ae, str):
             dest_ae = dest_ae.encode()
-        dest_ae = dest_ae.ljust(16)[:16]
+        dest_ae = dest_ae.ljust(16)   # no truncation: allow oversized dest AE for fuzzing
         elem_0600 = struct.pack('<HH I', 0x0000, 0x0600, len(dest_ae)) + dest_ae
 
         command_set = self._build_dimse_command(sop_class, 0x0021, msg_id, 0x0102,
