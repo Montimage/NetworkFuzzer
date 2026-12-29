@@ -297,6 +297,9 @@ Examples:
     # Seed corpus
     parser.add_argument("--seed-dir", type=str, default=None,
                         help="Directory with prior corpus .json files to seed field mutations")
+    parser.add_argument("--stats-file", type=str, default=None,
+                        help="Write live dashboard stats to this JSON file (read by "
+                             "`python -m fuzzer.dashboard.viewer <file>`).")
 
     args = parser.parse_args()
 
@@ -788,8 +791,18 @@ Examples:
         model = create_agent(env, algorithm=args.algorithm, **agent_kwargs)
     start_time = time.monotonic()
 
+    stats_writer = None
+    if args.stats_file:
+        from fuzzer.dashboard import StatsWriter
+        stats_writer = StatsWriter(
+            path=args.stats_file, mode="rl", protocol=args.protocol,
+            target=f"{args.target_host}:{target_port}", total_execs=args.timesteps)
+        print(f"Live dashboard stats → {args.stats_file}  "
+              f"(view: python -m fuzzer.dashboard.viewer {args.stats_file})")
+
     try:
-        model = train_agent(model, total_timesteps=args.timesteps, model_path=args.model_out)
+        model = train_agent(model, total_timesteps=args.timesteps,
+                            model_path=args.model_out, stats_writer=stats_writer)
 
         _print_training_summary(env, model, start_time, adapter,
                                  args.target_host, target_port)
