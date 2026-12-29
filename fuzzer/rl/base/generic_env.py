@@ -381,7 +381,7 @@ class GenericFuzzEnv(gym.Env):
         # ── seq_payload: invalid sequence + payload injection ─────────────
         # These are the highest-value actions: deep AMF state reached via the
         # sequence, then the payload triggers NAS-decoder / pkbuf errors.
-        if (self.mode in ("aggressive", "hybrid") and invalid_states and payload_targets
+        if (self.mode in ("aggressive", "hybrid", "session") and invalid_states and payload_targets
                 and not self.no_stateful_chains):
             for state in invalid_states:
                 for target in payload_targets:
@@ -402,7 +402,7 @@ class GenericFuzzEnv(gym.Env):
         # gmm-handler / NAS decoder instead of being rejected at setup stage.
         # seq_mutation is BOTH spec-derived (semantic-field boundary values) AND
         # stateful (inside an invalid sequence) — drop it if either is ablated.
-        if (self.mode in ("semantic", "hybrid") and invalid_states and semantic_fields
+        if (self.mode in ("semantic", "hybrid", "session") and invalid_states and semantic_fields
                 and not self.no_spec_mutations and not self.no_stateful_chains):
             for state in invalid_states:
                 for field_def in semantic_fields:
@@ -419,7 +419,7 @@ class GenericFuzzEnv(gym.Env):
                         ))
 
         # ── state: sequence-only actions ───────────────────────────────────
-        if self.mode in ("state", "hybrid") and not self.no_stateful_chains:
+        if self.mode in ("state", "hybrid", "session") and not self.no_stateful_chains:
             for transition in state_transitions:
                 self.actions.append((
                     "state",
@@ -2063,7 +2063,7 @@ class GenericFuzzEnv(gym.Env):
             action_key = (f"body_fuzz:{action_params.get('template', 'unknown')}"
                           f":{action_params.get('field_path', 'unknown')}")
         else:
-            action_key = f"{action_type}:{action_params.get('field', action_params.get('target', action_params.get('sequence', 'unknown')))}"
+            action_key = f"{action_type}:{action_params.get('field', action_params.get('target', action_params.get('sequence', action_params.get('name', 'unknown'))))}"
 
         # Snapshot gcov coverage count before executing so we can attribute
         # any new lines to the specific action that triggered them.
