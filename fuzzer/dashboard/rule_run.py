@@ -13,8 +13,8 @@ output dir that also has bugs.csv / coverage_ts.csv; this runner reads them too.
 """
 
 import argparse
+import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -23,33 +23,7 @@ import time
 from fuzzer.dashboard import StatsWriter
 from fuzzer.dashboard import viewer
 
-_FINAL = re.compile(r"Packets forwarded: (\d+), dropped: (\d+)")
-_PPS = re.compile(r"forwarded packets ([\d.]+) pps \(total: (\d+) packets\)")
 
-
-def _cumulative(log_path):
-    """Cumulative packets across all replay passes in the log + live pps.
-
-    Each pass is a fresh process that resets its own counter, so we sum the
-    per-pass finals and add the in-progress pass's running total.
-    """
-    fwd = dropped = passes = 0
-    pps = 0.0
-    inflight = 0
-    try:
-        with open(log_path, errors="ignore") as f:
-            for line in f:
-                m = _FINAL.search(line)
-                if m:
-                    fwd += int(m.group(1)); dropped += int(m.group(2))
-                    passes += 1; inflight = 0
-                    continue
-                m = _PPS.search(line)
-                if m:
-                    pps = float(m.group(1)); inflight = int(m.group(2))
-    except FileNotFoundError:
-        pass
-    return fwd + inflight, dropped, pps, passes
 
 
 def _count_bugs(bugs_csv):
@@ -73,6 +47,18 @@ def _latest_cov(cov_csv):
     except (FileNotFoundError, ValueError):
         pass
     return None
+
+
+def _read_engine(path):
+    """Read the current pass's counts from the engine's native stats file
+    (replay.c NF_STATS_FILE hook): (forwarded, received, pps, alerts)."""
+    try:
+        with open(path) as f:
+            rb = json.load(f).get("rule_based", {})
+        return (int(rb.get("packets_forwarded", 0)), int(rb.get("packets_received", 0)),
+                float(rb.get("pps", 0.0)), int(rb.get("alerts", 0)))
+    except Exception:
+        return (0, 0, 0.0, 0)
 
 
 def _build_cmd(a, host, port):
@@ -154,28 +140,50 @@ def main():
     # flush final stats) also runs when stopped by `kill`/`timeout`, not just Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
+    # The engine writes its own stats here (replay.c NF_STATS_FILE hook): richer
+    # than log-parsing (gives alerts/rules-fired) and exact. Each replay pass is a
+    # fresh process that resets the file, so we accumulate completed passes.
+    engine_json = os.path.join(a.run_dir, "engine.json")
+    try:
+        os.remove(engine_json)
+    except OSError:
+        pass
+    child_env = {**os.environ, "NF_STATS_FILE": engine_json}
+    base_fwd = base_alerts = passes = 0
+
     def _spawn():
         lf = open(log_path, "ab")
         # Detached session so our Ctrl-C doesn't go straight to sudo/replay via the
         # shared tty; we stop it explicitly in the finally block.
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                env=child_env)
 
     try:
         while not stop:
             if proc is None or proc.poll() is not None:
-                if proc is not None and a.once:
-                    break
+                if proc is not None:
+                    # Pass finished: fold its final counts into the running totals.
+                    f_fwd, _f_recv, _f_pps, f_alerts = _read_engine(engine_json)
+                    base_fwd += f_fwd; base_alerts += f_alerts; passes += 1
+                    if a.once:
+                        break
+                try:
+                    os.remove(engine_json)   # fresh file for the next pass
+                except OSError:
+                    pass
                 proc = _spawn()
-            fwd, dropped, pps, passes = _cumulative(log_path)
-            bugs = _count_bugs(bugs_csv)
-            cov = _latest_cov(cov_csv)
+            cur_fwd, _recv, cur_pps, cur_alerts = _read_engine(engine_json)
+            fwd = base_fwd + cur_fwd
+            alerts = base_alerts + cur_alerts
+            bugs = _count_bugs(bugs_csv)          # crashes: compare-harness only
+            cov = _latest_cov(cov_csv)            # coverage: compare-harness only
             if bugs > prev_bugs:
                 w.mark_crash(); prev_bugs = bugs
             w.set_execs(fwd)
             patch = {"findings": {"crashes": {"total": bugs, "unique": bugs}},
-                     "rule_based": {"packets_forwarded": fwd, "packets_dropped": dropped,
-                                    "pps": round(pps, 1), "passes": passes}}
+                     "rule_based": {"packets_forwarded": fwd, "pps": round(cur_pps, 1),
+                                    "alerts": alerts, "passes": passes}}
             if cov is not None:
                 patch["coverage"] = {"percent": cov}
             w.merge(patch)

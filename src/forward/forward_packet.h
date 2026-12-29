@@ -36,6 +36,12 @@ void forward_packet_on_receiving_packet_before_rule_processing(const ipacket_t *
 /**
  * When there exist a FORWARD rule that is satisfied,
  */
+/**
+ * Expose the running forward/drop counters (for the native stats hook).
+ */
+void forward_packet_get_stats( const forward_packet_context_t *context,
+		uint64_t *forwarded, uint64_t *dropped );
+
 void forward_packet_mark_being_satisfied( forward_packet_context_t *context );
 void forward_packet_on_receiving_packet_after_rule_processing( const ipacket_t * ipacket, forward_packet_context_t *context );
 

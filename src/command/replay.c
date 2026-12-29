@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <signal.h>
@@ -39,6 +40,14 @@ typedef struct context_struct{
 static size_t total_received_reports   = 0;
 static size_t total_received_packets   = 0;
 static size_t proto_atts_count        = 0;
+
+//Native live-stats hook: when $NF_STATS_FILE is set, write a dashboard-schema
+//stats.json (read directly by `python -m fuzzer.dashboard.viewer`) ~once/sec.
+static const char *stats_path       = NULL;   //from getenv("NF_STATS_FILE")
+static uint64_t    stats_alerts     = 0;       //rules fired (verdicts emitted)
+static time_t      stats_start_time = 0;
+static time_t      stats_last_write = 0;
+
 proto_attribute_t const *const*proto_atts  = NULL;
 
 static pcap_t *pcap = NULL;
@@ -49,6 +58,55 @@ static mmt_sec_handler_t *sec_handler  = NULL;
 static mmt_handler_t *mmt_dpi_handler = NULL;
 static config_t *config = NULL;
 static context_t context = {0};
+
+static void _write_stats_json( const char *status ){
+	if( stats_path == NULL )
+		return;
+	uint64_t fwd = 0, dropped = 0;
+	if( context.forward_context )
+		forward_packet_get_stats( context.forward_context, &fwd, &dropped );
+	time_t now = time( NULL );
+	double elapsed = stats_start_time ? (double)( now - stats_start_time ) : 0.0;
+	double pps = elapsed > 0 ? fwd / elapsed : 0.0;
+
+	char buf[1400];
+	snprintf( buf, sizeof(buf),
+		"{\"schema_version\":1,\"mode\":\"rule-based\",\"status\":\"%s\","
+		"\"elapsed_sec\":%.1f,"
+		"\"execs\":{\"total\":%llu,\"per_sec\":%.1f},"
+		"\"findings\":{\"crashes\":{\"total\":0,\"unique\":0},"
+		"\"hangs\":{\"total\":0,\"unique\":0}},"
+		"\"rule_based\":{\"packets_received\":%zu,\"packets_forwarded\":%llu,"
+		"\"packets_dropped\":%llu,\"pps\":%.1f,\"alerts\":%llu},"
+		"\"updated_at\":%ld}",
+		status, elapsed,
+		(unsigned long long) fwd, pps,
+		total_received_packets, (unsigned long long) fwd,
+		(unsigned long long) dropped, pps, (unsigned long long) stats_alerts,
+		(long) now );
+
+	//atomic: write a temp then rename so the viewer never sees a partial file
+	char tmp[1200];
+	snprintf( tmp, sizeof(tmp), "%s.tmp", stats_path );
+	FILE *f = fopen( tmp, "w" );
+	if( f ){
+		fputs( buf, f );
+		fclose( f );
+		if( rename( tmp, stats_path ) != 0 )
+			unlink( tmp );
+	}
+}
+
+//Called on the hot path; throttled to at most once per second.
+static inline void _maybe_write_stats(){
+	if( stats_path == NULL )
+		return;
+	time_t now = time( NULL );
+	if( now != stats_last_write ){
+		stats_last_write = now;
+		_write_stats_json( "running" );
+	}
+}
 
 #define DEFAULT_CONFIG_FILE     "./networkfuzzer.conf"
 void usage(const char * prg_name) {
@@ -198,6 +256,8 @@ static void _print_security_verdict(
 	forward_packet_context_t *context = (forward_packet_context_t *) user_data;
 	char message[10000];
 	size_t len;
+
+	stats_alerts ++;   //native stats hook: a rule fired
 
 	//Special processing when the rule is FORWARD
 	if( rule->type_id == RULE_TYPE_FORWARD && context ){
@@ -492,6 +552,7 @@ static int _packet_handle( const ipacket_t *ipacket, void *args ) {
 	if( context->config->forward->is_enable )
 		forward_packet_on_receiving_packet_after_rule_processing( ipacket, context->forward_context );
 
+	_maybe_write_stats();   //native live-stats hook (throttled, no-op unless NF_STATS_FILE set)
 
 	return ret;
 }
@@ -536,6 +597,9 @@ static inline void termination(){
 	fprintf(stderr, "%12zu packets received\n", total_received_packets );
 	fprintf(stderr, "%12zu messages received\n", total_received_reports );
 	fprintf(stderr, "%12zu alerts generated\n", alerts_count );
+
+	stats_alerts = alerts_count;        //authoritative final count
+	_write_stats_json( "done" );        //native stats hook: final snapshot
 
 	if( pcap )
 		pcap_close( pcap );
@@ -650,6 +714,11 @@ int replay(int argc, char** argv) {
 	context.config = config;
 	context.forward_context = forward_context;
 	context.sec_handler = sec_handler;
+
+	//Native live-stats hook: emit dashboard stats.json when NF_STATS_FILE is set.
+	stats_path = getenv( "NF_STATS_FILE" );
+	stats_start_time = time( NULL );
+	_write_stats_json( "running" );   //initial snapshot so the viewer has something immediately
 
 	//Register a packet handler, it will be called for every processed packet
 	register_packet_handler(mmt_dpi_handler, 1, _packet_handle, &context );
