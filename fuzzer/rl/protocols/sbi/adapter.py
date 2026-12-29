@@ -612,6 +612,10 @@ class SbiAdapter(ProtocolAdapter):
     Reuses inject_http2.c's TCP-with-preface approach for raw frame injection.
     """
 
+    # The SBI adapter samples gcov itself in compute_reward (coverage reward),
+    # so GenericFuzzEnv.step() must NOT double-sample for it.
+    _self_samples_gcov = True
+
     def __init__(self,
                  nf_type:       str = 'NRF',
                  plmn_mcc:      str = '001',

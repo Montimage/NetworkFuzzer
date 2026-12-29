@@ -2038,6 +2038,25 @@ class GenericFuzzEnv(gym.Env):
 
         reward, info = self._execute_action(action_type, action_params)
 
+        # Generic gcov sampling: for adapters that don't sample themselves (the
+        # SBI adapter does, in compute_reward), dump+read the primary NF's coverage
+        # here so gcov works for ALL protocols (PFCP/NGAP/GTP-U). Rate-limited
+        # internally by eval_every, so calling every step is cheap.
+        if _gcov_enabled and not getattr(self.adapter, '_self_samples_gcov', False):
+            try:
+                _nf = getattr(_monitor, '_primary_nf', '') or ''
+                # One-time per-campaign baseline reset: absorb previously covered
+                # lines so only paths reached DURING this campaign earn rewards.
+                if not getattr(self, '_gcov_campaign_reset_done', False):
+                    _monitor.gcov_campaign_reset()
+                    self._gcov_campaign_reset_done = True
+                _monitor.gcov_new_lines(
+                    nf_filter=(f'src/{_nf.lower()}' if _nf else None),
+                    dump_first=True,
+                    eval_every=int(os.environ.get('GCOV_EVAL_EVERY', '25')))
+            except Exception:
+                pass
+
         # gcov attribution: log which action unlocked new source lines.
         if _gcov_enabled:
             _gcov_after = _monitor.gcov_coverage_count

@@ -431,6 +431,12 @@ Examples:
     # Get protocol adapter
     try:
         adapter_kwargs = {}
+        # Shared gcov dirs (open5GS --gcov build) — used by sbi/pfcp/ngap/gtpu so
+        # source-level line+function coverage works for ALL 5G protocols.
+        _gcov_gcda = getattr(args, 'gcov_gcda_dir', None)
+        _gcov_src = getattr(args, 'gcov_src_dir', None)
+        if _gcov_gcda and not _gcov_src:
+            _gcov_src = os.path.dirname(_gcov_gcda.rstrip('/'))
         if args.protocol.lower() == "dicom":
             adapter_kwargs = {
                 "called_ae": args.called_ae,
@@ -453,16 +459,12 @@ Examples:
                 "core":     args.core,
                 "bin_dir":  _bin_dir,
                 "go_cover_dir": _go_cover,
+                "gcov_gcda_dir": _gcov_gcda,
+                "gcov_src_dir":  _gcov_src,
             }
         elif args.protocol.lower() == "sbi":
             extra = [n.strip().upper() for n in args.extra_nfs.split(',')
                      if n.strip()] if args.extra_nfs else []
-            # Auto-derive gcov_src_dir as parent of gcov_gcda_dir when not set
-            _gcov_src = getattr(args, 'gcov_src_dir', None)
-            _gcov_gcda = getattr(args, 'gcov_gcda_dir', None)
-            if _gcov_gcda and not _gcov_src:
-                import os as _os
-                _gcov_src = _os.path.dirname(_gcov_gcda.rstrip('/'))
             # Go coverage-guided reward (free5GC): use --go-cover-dir, else
             # auto-derive from the newest /tmp/free5gc-*-cov/<nf> if it exists
             # (i.e. a start-cover NF is running).  Inactive otherwise.
@@ -503,6 +505,8 @@ Examples:
                 "runtime":       "k8s" if _free5gc_k8s else "local",
                 "kubeconfig":    _kubeconfig,
                 "k8s_namespace": args.k8s_up_namespace,
+                "gcov_gcda_dir": _gcov_gcda,
+                "gcov_src_dir":  _gcov_src,
                 # Fake-SMF identity (Node ID / F-SEID), decoupled from --target-host
                 # (the UPF's N4 address).  None keeps the legacy behaviour.
                 "cp_ip":         args.pfcp_cp_ip,
@@ -525,6 +529,9 @@ Examples:
                 "target_host":        args.target_host or "127.0.0.1",
                 "target_port":        args.target_port or 2152,
                 "core":               args.core,
+                "bin_dir":            _bin_dir,
+                "gcov_gcda_dir":      _gcov_gcda,
+                "gcov_src_dir":       _gcov_src,
                 "nf_log":             args.nf_log or None,
                 "free5gc_runtime":    args.free5gc_runtime,
                 "kubeconfig":         _kubeconfig,
