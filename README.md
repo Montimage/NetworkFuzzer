@@ -87,6 +87,11 @@ python fuzzer/rl/train_protocol.py --protocol pfcp \
 python fuzzer/rl/train_protocol.py --list-protocols
 ```
 
+![RL fuzzing dashboard](docs/assets/dashboard-rl.svg)
+
+*RL dashboard: execs/s, crashes/hangs, corpus, episode reward, novel states and
+top actions — here fuzzing DICOM against Orthanc.*
+
 ### Rule-based fuzzing (with dashboard)
 
 Replays a seed pcap through the target. Needs root (raw-socket injection) and
@@ -100,6 +105,11 @@ sudo -E env PYTHONPATH=. python -m fuzzer.dashboard.rule_run \
 
 Crash detection is built in: TCP/SCTP targets are probed by connect; UDP NFs
 (PFCP/GTP-U) use process liveness (`--health-pgrep`, defaults to `open5gs-upfd`).
+
+![Rule-based fuzzing dashboard](docs/assets/dashboard-rule-based.svg)
+
+*Rule-based dashboard: packets forwarded, pps, alerts (MMT-Security rules fired)
+and target health — the replay engine driven through the same live view.*
 
 ### Dashboard only
 
@@ -120,41 +130,3 @@ sudo scripts/open5gs.sh setup v2.7.7          # build (ASAN by default)
 sudo scripts/open5gs.sh start v2.7.7          # run all NFs
 #   add --gcov for a coverage build, --no-asan for a plain build
 ```
-
-## Docker / Kubernetes
-
-The container runs any protocol in either mode, driven by environment variables
-(`ALGO`, `PROTOCOL`, `TARGET_HOST`, `TARGET_PORT`, …). `ALGO=idle` (default)
-keeps the pod up for manual `exec`.
-
-```bash
-# RL fuzz PFCP against a UPF, straight from Docker:
-docker run --rm --cap-add=NET_ADMIN --cap-add=NET_RAW \
-    -e ALGO=rl -e PROTOCOL=pfcp -e TARGET_HOST=127.0.0.7 -e TARGET_PORT=8805 \
-    networkfuzzer
-```
-
-### Helm
-
-```bash
-helm install nf k8s/helm-chart/ \
-    --set networkfuzzer.config.protocol=pfcp \
-    --set networkfuzzer.config.algo=rl \
-    --set networkfuzzer.config.targetHost=10.0.0.7 \
-    --set networkfuzzer.config.targetPort=8805
-
-# DICOM example:
-helm install nf k8s/helm-chart/ \
-    --set networkfuzzer.config.protocol=dicom \
-    --set networkfuzzer.config.algo=rl \
-    --set networkfuzzer.config.targetHost=orthanc.svc \
-    --set networkfuzzer.config.targetPort=4242
-```
-
-All knobs are documented in [`k8s/helm-chart/values.yaml`](k8s/helm-chart/values.yaml).
-Crash/hang corpora and dashboard stats persist on the chart's PVC under
-`fuzzer/data`.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
