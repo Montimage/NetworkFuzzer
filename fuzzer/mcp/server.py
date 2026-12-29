@@ -39,9 +39,10 @@ mcp = FastMCP(
         "NetworkFuzzer fuzzes DICOM and 5G core protocols (sbi, ngap, pfcp, gtpu) "
         "with two engines: RL-guided fuzzing and rule-based pcap replay. "
         "Typical flow: networkfuzzer_list_protocols to see what's supported, then "
-        "networkfuzzer_fuzz (RL) or networkfuzzer_replay (rule-based) against a "
-        "running target, then networkfuzzer_results to read crashes/hangs/coverage. "
-        "Fuzzing needs a live target; rule-based replay needs root (NIC injection)."
+        "networkfuzzer_fuzz (RL, runs as a background job — poll with "
+        "networkfuzzer_job_status) or networkfuzzer_replay (rule-based, synchronous) "
+        "against a running target. Fuzzing needs a live target; rule-based replay "
+        "needs root (NIC injection)."
     ),
 )
 
@@ -80,15 +81,13 @@ def networkfuzzer_fuzz(
     core: str = "open5gs",
     called_ae: str = "ORTHANC",
     calling_ae: str = "FUZZER",
-    timeout: int = 1800,
 ) -> str:
-    """Run RL-guided fuzzing against a live target (DICOM or 5G).
+    """Start RL-guided fuzzing against a live target (DICOM or 5G) as a BACKGROUND job.
 
-    The RL agent learns which mutations/sequences drive the target into new
-    states, crashes and hangs. Blocks until the run finishes or `timeout`
-    elapses; keep `timesteps` modest for interactive use. Results (crashes,
-    hangs, coverage) are written to a stats file — read it with
-    networkfuzzer_results using the path returned here.
+    Returns immediately with a job_id — campaigns run for minutes. Poll progress
+    with networkfuzzer_job_status(job_id), list all with networkfuzzer_jobs(),
+    and stop early with networkfuzzer_stop(job_id). The RL agent learns which
+    mutations/sequences drive the target into new states, crashes and hangs.
 
     Args:
         protocol: dicom | sbi | ngap | ngap_nas | pfcp | gtpu | ella_api.
@@ -98,20 +97,40 @@ def networkfuzzer_fuzz(
         timesteps: RL training steps (default 5000; larger = longer).
         core: 5G core implementation — open5gs | free5gc (ignored for dicom).
         called_ae/calling_ae: DICOM AE titles (ignored for 5G).
-        timeout: hard wall-clock limit in seconds (default 1800).
     """
     if protocol not in DEFAULT_PORTS:
         return f"ERROR: unknown protocol '{protocol}'. Valid: {', '.join(DEFAULT_PORTS)}"
     if mode not in FUZZ_MODES:
         return f"ERROR: unknown mode '{mode}'. Valid: {', '.join(FUZZ_MODES)}"
-    stats = _stats_path(f"fuzz-{protocol}")
-    result = runner.run_rl_fuzz(
+    info = runner.start_rl_fuzz(
         protocol=protocol, target_host=target_host, target_port=target_port,
         mode=mode, timesteps=timesteps, core=core,
         called_ae=called_ae, calling_ae=calling_ae,
-        stats_file=stats, timeout=timeout,
     )
-    return f"{result.summary()}\n\nStats file (use networkfuzzer_results): {stats}"
+    info["poll_with"] = f"networkfuzzer_job_status(job_id='{info['job_id']}')"
+    return json.dumps(info, indent=2)
+
+
+@mcp.tool()
+def networkfuzzer_job_status(job_id: str) -> str:
+    """Status + live progress of a background fuzz job (from networkfuzzer_fuzz).
+
+    Reports state (running | done | failed), elapsed time, and live progress
+    (execs, crashes, hangs, coverage) read from the job's stats file.
+    """
+    return json.dumps(runner.job_status(job_id), indent=2)
+
+
+@mcp.tool()
+def networkfuzzer_jobs() -> str:
+    """List all fuzz jobs started this session, with their state and progress."""
+    return json.dumps(runner.list_jobs(), indent=2)
+
+
+@mcp.tool()
+def networkfuzzer_stop(job_id: str) -> str:
+    """Stop a running background fuzz job (saves the model + marks stats stopped)."""
+    return json.dumps(runner.stop_job(job_id), indent=2)
 
 
 @mcp.tool()

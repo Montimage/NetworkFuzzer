@@ -232,3 +232,4 @@ pcap/dump.pcap
 # MCP user-local generated config
 .mcp.json
 scripts/run_mcp_server.sh
+fuzzer/data/mcp_jobs/
