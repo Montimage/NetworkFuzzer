@@ -269,10 +269,16 @@ def _top_actions(model_obj, n: int = 8):
     out = []
     for name, d in stats or []:
         if isinstance(d, dict):
+            # get_action_stats returns {"count","reward","crashes","hangs"};
+            # derive n and the average reward from those.
+            cnt = _safe_int(d.get("count", d.get("n")))
+            rew = _safe_float(d.get("reward", 0.0))
+            avg = d.get("avg", d.get("avg_reward"))
+            avg = _safe_float(avg) if avg is not None else (rew / cnt if cnt else 0.0)
             out.append({
                 "action": name,
-                "avg_reward": round(_safe_float(d.get("avg", d.get("avg_reward", 0.0))), 2),
-                "n": _safe_int(d.get("n")),
+                "avg_reward": round(avg, 2),
+                "n": cnt,
                 "crashes": _safe_int(d.get("crashes")),
                 "hangs": _safe_int(d.get("hangs")),
             })
