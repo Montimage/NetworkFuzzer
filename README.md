@@ -88,6 +88,23 @@ python fuzzer/rl/train_protocol.py --protocol pfcp \
 python fuzzer/rl/train_protocol.py --list-protocols
 ```
 
+**Fuzzing modes** (`--mode`, applies to both DICOM and 5G) select which action
+families the agent explores:
+
+| `--mode`     | Actions explored |
+|--------------|------------------|
+| `semantic`   | single-field boundary/invalid mutations in their correct message context |
+| `aggressive` | payload injection (overflows, format strings, null bytes, …) |
+| `state`      | protocol state-machine sequences (valid + invalid orderings) |
+| `session`    | fuzzing **inside an established session** — 5G: stateful sequence+payload/mutation chains; DICOM: byte-level, structure-aware mutation of a PDATA PDU within a valid association (reaches the DIMSE command parser) |
+| `hybrid`     | all of the above combined (default) |
+
+```bash
+# e.g. focus on deep, session-based fuzzing only:
+python fuzzer/rl/train_protocol.py --protocol dicom --target-host 127.0.0.1 \
+    --target-port 4242 --called-ae ORTHANC --mode session --timesteps 50000
+```
+
 ![RL fuzzing dashboard](docs/assets/dashboard-rl.svg)
 
 *RL dashboard: execs/s, crashes/hangs, corpus, episode reward, novel states and
@@ -156,8 +173,7 @@ NetworkFuzzer's SBI fuzzer found an **unauthenticated remote DoS in the open5GS
 SMF**: a single `POST /nsmf-pdusession/v1/sm-contexts` with an **empty `supi`**
 aborts the process at `ogs_assert(klen)` (`lib/core/ogs-hash.c:316`), because
 `strlen("") == 0` is passed as a hash-key length. Affected **v2.7.7**
-(**CVE-2026-78810** — RESERVED; CVSS 3.1 **8.6 High**); fixed on `main`. Full
-walk-through below.
+(**CVE-2026-78810** — RESERVED; CVSS 3.1 **8.6 High**); fixed on `main`. 
 
 ### 1. Install and run the buggy version (v2.7.7)
 
