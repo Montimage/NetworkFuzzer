@@ -19,8 +19,6 @@ echo "Project root: $PROJECT_ROOT"
 # Detect Python
 if [ -n "$NETWORKFUZZER_PYTHON" ]; then
     PYTHON="$NETWORKFUZZER_PYTHON"
-elif [ -f "$PROJECT_ROOT/../acas-server/venv-agent/bin/python3" ]; then
-    PYTHON="$PROJECT_ROOT/../acas-server/venv-agent/bin/python3"
 elif [ -f "$PROJECT_ROOT/venv/bin/python3" ]; then
     PYTHON="$PROJECT_ROOT/venv/bin/python3"
 elif [ -f "$PROJECT_ROOT/.venv/bin/python3" ]; then
