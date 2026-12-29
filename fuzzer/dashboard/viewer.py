@@ -76,11 +76,18 @@ def _render(d, path):
         out.append(_row("", _bar(total / tgt if tgt else 0)))
 
     cov = d.get("coverage", {})
-    if cov.get("percent") is not None:
-        out.append(_row("coverage", _bar(cov["percent"] / 100.0), YELLOW))
-    elif any(cov.get(k) is not None for k in ("lines", "functions", "edges")):
-        parts = [f"{k}={cov[k]}" for k in ("edges", "lines", "functions") if cov.get(k) is not None]
-        out.append(_row("coverage", ", ".join(parts), YELLOW))
+    if cov.get("line_pct") is not None:
+        lt = f"  ({cov.get('lines')}/{cov.get('lines_total')})" if cov.get("lines_total") else ""
+        out.append(_row("coverage (line)", _bar(cov["line_pct"] / 100.0) + lt, YELLOW))
+    if cov.get("func_pct") is not None:
+        ft = f"  ({cov.get('funcs')}/{cov.get('funcs_total')})" if cov.get("funcs_total") else ""
+        out.append(_row("coverage (func)", _bar(cov["func_pct"] / 100.0) + ft, YELLOW))
+    if cov.get("line_pct") is None and cov.get("func_pct") is None:
+        if cov.get("percent") is not None:
+            out.append(_row("coverage", _bar(cov["percent"] / 100.0), YELLOW))
+        elif any(cov.get(k) is not None for k in ("lines", "functions", "edges")):
+            parts = [f"{k}={cov[k]}" for k in ("edges", "lines", "functions") if cov.get(k) is not None]
+            out.append(_row("coverage", ", ".join(parts), YELLOW))
 
     f = d.get("findings", {})
     cr = f.get("crashes", {}); hg = f.get("hangs", {})

@@ -305,6 +305,38 @@ _install_deps() {
     apt-get install -y "${missing[@]}"
 }
 
+# Patch src/main.c so the NF's SIGUSR2 handler flushes gcov counters live.
+# Idempotent (keyed on a marker). The NF binary has the real libgcov runtime, so
+# calling __gcov_dump() from its own signal thread works where an LD_PRELOAD can't.
+_patch_gcov_live_dump() {
+    local f="${OPEN5GS_DIR}/src/main.c"
+    [[ -f "$f" ]] || return 0
+    python3 - "$f" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "NETWORKFUZZER-GCOV-LIVE-DUMP" in s:
+    raise SystemExit(0)
+anchor = "static int check_signal(int signum)"
+decl = ("/* NETWORKFUZZER-GCOV: weak so non-coverage builds link (then NULL). */\n"
+        "extern void __gcov_dump(void) __attribute__((weak));\n\n")
+old = ("    case SIGUSR2:\n"
+       "        talloc_report_full(__ogs_talloc_core, stderr);\n"
+       "        break;")
+new = ("    case SIGUSR2:\n"
+       "        /* NETWORKFUZZER-GCOV-LIVE-DUMP: flush gcov counters live on a\n"
+       "         * --coverage build (real runtime; weak -> NULL otherwise). */\n"
+       "        if (__gcov_dump) { __gcov_dump(); break; }\n"
+       "        talloc_report_full(__ogs_talloc_core, stderr);\n"
+       "        break;")
+if anchor in s and old in s:
+    s = s.replace(anchor, decl + anchor, 1).replace(old, new, 1)
+    open(p, "w").write(s)
+    print("  [gcov] patched src/main.c for live __gcov_dump on SIGUSR2")
+else:
+    print("  [gcov] WARNING: could not patch src/main.c (upstream changed?)", file=sys.stderr)
+PY
+}
+
 # ---------------------------------------------------------------------------
 # setup — clone, checkout version, build (ASAN by default; gcov with --gcov)
 # ---------------------------------------------------------------------------
@@ -338,6 +370,13 @@ cmd_setup() {
     if git -C "${OPEN5GS_DIR}" show-ref --verify --quiet "refs/remotes/origin/${VERSION}"; then
         echo "  Fast-forwarding branch ${VERSION} to origin/${VERSION} ..."
         git -C "${OPEN5GS_DIR}" reset --hard "origin/${VERSION}"
+    fi
+
+    # gcov build: patch src/main.c so SIGUSR2 flushes gcov counters live (the NF's
+    # own signal thread can call __gcov_dump; an LD_PRELOAD cannot). Re-applied each
+    # setup because the reset --hard above reverts the working tree.
+    if (( GCOV_BUILD )); then
+        _patch_gcov_live_dump
     fi
 
     # Configure with meson (reconfigure if build dir already exists)

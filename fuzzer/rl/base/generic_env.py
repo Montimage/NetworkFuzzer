@@ -2128,10 +2128,28 @@ class GenericFuzzEnv(gym.Env):
         mon = getattr(self.adapter, '_monitor', None)
         if mon is None or not getattr(mon, '_gcov_gcda_dir', None):
             return None
+        out: Dict[str, Any] = {}
+        # Line/function % + totals from the last lcov read (cheap, cached).
         try:
-            return {"lines": int(mon.gcov_coverage_count)}
+            summ = mon.gcov_coverage_summary()
         except Exception:
-            return None
+            summ = None
+        if summ:
+            out.update({
+                "line_pct":    summ.get("line_pct"),
+                "lines":       summ.get("lines_covered"),
+                "lines_total": summ.get("lines_total"),
+                "func_pct":    summ.get("func_pct"),
+                "funcs":       summ.get("funcs_covered"),
+                "funcs_total": summ.get("funcs_total"),
+            })
+        # Fallback: campaign-cumulative covered-line count (reward set).
+        try:
+            if out.get("lines") is None:
+                out["lines"] = int(mon.gcov_coverage_count)
+        except Exception:
+            pass
+        return out or None
 
     def close(self):
         if self._sock is not None:

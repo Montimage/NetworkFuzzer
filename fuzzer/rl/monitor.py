@@ -1818,9 +1818,15 @@ class NfMonitor:
                 pass
 
     def _parse_lcov_info(self, info_file: str) -> List[Tuple[str, int]]:
-        """Parse lcov .info file; return (basename, lineno) pairs with count > 0."""
+        """Parse lcov .info; return (basename, lineno) pairs with count > 0.
+
+        Also tallies LF/LH (lines found/hit) and FNF/FNH (functions found/hit) and
+        caches a summary dict on self._gcov_summary (line%/func% with totals) for
+        the dashboard — computed from the same .info, so no extra lcov cost.
+        """
         covered: List[Tuple[str, int]] = []
         current_file = ''
+        lf = lh = fnf = fnh = 0
         try:
             with open(info_file) as f:
                 for raw in f:
@@ -1837,9 +1843,31 @@ class NfMonitor:
                                     covered.append((current_file, lineno))
                             except ValueError:
                                 pass
+                    elif line.startswith('LF:'):
+                        try: lf += int(line[3:])
+                        except ValueError: pass
+                    elif line.startswith('LH:'):
+                        try: lh += int(line[3:])
+                        except ValueError: pass
+                    elif line.startswith('FNF:'):
+                        try: fnf += int(line[4:])
+                        except ValueError: pass
+                    elif line.startswith('FNH:'):
+                        try: fnh += int(line[4:])
+                        except ValueError: pass
         except OSError:
             pass
+        self._gcov_summary = {
+            'lines_covered': lh, 'lines_total': lf,
+            'line_pct': round(100.0 * lh / lf, 1) if lf else None,
+            'funcs_covered': fnh, 'funcs_total': fnf,
+            'func_pct': round(100.0 * fnh / fnf, 1) if fnf else None,
+        }
         return covered
+
+    def gcov_coverage_summary(self) -> Optional[Dict]:
+        """Cached line/function coverage from the last lcov read (dashboard)."""
+        return getattr(self, '_gcov_summary', None)
 
     @property
     def gcov_coverage_count(self) -> int:
