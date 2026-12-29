@@ -7,6 +7,7 @@ DicomFuzzEnv environment.
 """
 
 import os
+import sys
 import time
 import logging
 
@@ -75,7 +76,7 @@ class ProgressCallback:
     """Time-based progress callback (prints every 60s regardless of step count)."""
 
     def __init__(self, log_interval=500, total_timesteps=10000, print_every_sec=60,
-                 fuzz_env=None):
+                 fuzz_env=None, stats_writer=None, render_inline=False):
         self.log_interval = log_interval        # kept for compat, not used for printing
         self.total_timesteps = total_timesteps
         self.print_every_sec = print_every_sec
@@ -89,6 +90,13 @@ class ProgressCallback:
         # Direct reference to the underlying GenericFuzzEnv — avoids fragile
         # SB3 locals_ introspection which fails silently across SB3 versions.
         self._fuzz_env = fuzz_env
+        # Optional live-dashboard writer (dashboard.StatsWriter). Throttles its
+        # own disk writes, so calling it every step is cheap and hot-loop safe.
+        self._stats_writer = stats_writer
+        # Render the dashboard in-place in this terminal (AFL++ style). Only set
+        # when stdout is a TTY and logs have been routed off the terminal.
+        self._render_inline = render_inline
+        self._last_render = 0.0
 
     def __call__(self, locals_, globals_):
         """Called after each step."""
@@ -124,6 +132,33 @@ class ProgressCallback:
                        f"Hangs: {self.hangs} | Crashes: {self.crashes} (unique: {self.unique_crashes})")
             self.last_log = self.num_timesteps
 
+        # Live dashboard: emit a stats.json snapshot (throttled inside the writer).
+        if self._stats_writer is not None:
+            try:
+                from fuzzer.dashboard import rl_snapshot
+                if self.crashes > getattr(self, "_last_stats_crashes", 0):
+                    self._stats_writer.mark_crash()   # timestamps "last crash ago"
+                self._last_stats_crashes = self.crashes
+                self._stats_writer.set_execs(self.num_timesteps)
+                self._stats_writer.merge(rl_snapshot(
+                    model_obj, self.crashes, self.hangs,
+                    self.unique_crashes, self.num_timesteps))
+                if self._render_inline:
+                    now = time.monotonic()
+                    if now - self._last_render >= 1.0:
+                        self._last_render = now
+                        from fuzzer.dashboard import viewer
+                        screen = (viewer._render(self._stats_writer.data,
+                                                 self._stats_writer.path)
+                                  + f"\n{viewer.DIM}  Ctrl-C to stop (model is saved; "
+                                    f"resume with --load-model){viewer.R}\n")
+                        # Explicit \r\n: stays aligned even if a child process
+                        # leaves the tty in raw mode (no ONLCR translation).
+                        sys.stdout.write("\033[2J\033[H" + screen.replace("\n", "\r\n"))
+                        sys.stdout.flush()
+            except Exception:
+                pass   # a dashboard error must never interrupt training
+
         return True
 
     @staticmethod
@@ -154,7 +189,7 @@ class ProgressCallback:
 
 
 def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_fuzzer.zip",
-                log_interval=10):
+                log_interval=10, stats_writer=None, render_inline=False):
     """
     Train the agent and save the model.
 
@@ -163,6 +198,7 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
         total_timesteps: total training steps
         model_path: where to save the trained model
         log_interval: log every N episodes
+        stats_writer: optional dashboard.StatsWriter for live stats.json output
 
     Returns:
         model: the trained (or partially trained) model
@@ -178,7 +214,9 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
     progress_interval = int(os.environ.get('RL_PROGRESS_INTERVAL', '25'))
     callback = ProgressCallback(
         log_interval=progress_interval,
-        total_timesteps=total_timesteps
+        total_timesteps=total_timesteps,
+        stats_writer=stats_writer,
+        render_inline=render_inline,
     )
 
     interrupted = False
@@ -200,6 +238,12 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
     logger.info(f"Hangs: {_final_hangs}, Crashes: {_final_crashes}")
     model.save(model_path)
     logger.info(f"Model saved to {model_path}")
+
+    if stats_writer is not None:
+        try:
+            stats_writer.finish("stopped" if interrupted else "done")
+        except Exception:
+            pass
 
     if interrupted:
         raise KeyboardInterrupt()

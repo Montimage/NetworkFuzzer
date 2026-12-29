@@ -174,6 +174,14 @@ void forward_packet_release( forward_packet_context_t *context ){
 	mmt_mem_free( context );
 }
 
+void forward_packet_get_stats( const forward_packet_context_t *context,
+		uint64_t *forwarded, uint64_t *dropped ){
+	if( context == NULL )
+		return;
+	if( forwarded ) *forwarded = context->nb_forwarded_packets;
+	if( dropped )   *dropped   = context->nb_dropped_packets;
+}
+
 void forward_packet_mark_being_satisfied( forward_packet_context_t *context ){
 	if( context == NULL )
 		return;

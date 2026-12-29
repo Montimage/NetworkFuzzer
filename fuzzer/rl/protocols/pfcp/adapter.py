@@ -803,6 +803,8 @@ class PfcpAdapter(ProtocolAdapter):
         k8s_namespace = kwargs.get('k8s_namespace')
         bin_dir = kwargs.get('bin_dir')
         go_cover_dir = kwargs.get('go_cover_dir')
+        gcov_gcda_dir = kwargs.get('gcov_gcda_dir')
+        gcov_src_dir = kwargs.get('gcov_src_dir')
         log_path = kwargs.get('nf_log')
         if not log_path and runtime != 'k8s':
             log_path = self._resolve_upf_log(core)
@@ -813,6 +815,8 @@ class PfcpAdapter(ProtocolAdapter):
             log_path=log_path,
             bin_dir=bin_dir,
             go_cover_dir=go_cover_dir,
+            gcov_gcda_dir=gcov_gcda_dir,
+            gcov_src_dir=gcov_src_dir,
             runtime=runtime,
             kubeconfig=kubeconfig,
             k8s_namespace=k8s_namespace,

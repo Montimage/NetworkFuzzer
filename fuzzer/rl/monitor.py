@@ -444,6 +444,28 @@ _DEPTH_PATTERNS: Dict[str, Dict[str, List[Tuple[float, str]]]] = {
 
 _ANSI_ESC = re.compile(r'\x1b\[[0-9;]*m')
 
+# Sanitizer (ASAN/UBSan) report parsing — reports go to <log_dir>/asan.<pid> /
+# ubsan.<pid> (open5gs.sh ASAN_OPTIONS/UBSAN_OPTIONS log_path), separate from the
+# NF's own log. Used to turn an ASAN-induced process death into a rich signature.
+_ASAN_ERR_RE   = re.compile(r'(?:ERROR|SUMMARY): AddressSanitizer:\s*([a-z0-9_-]+)')
+_ASAN_FRAME_RE = re.compile(r'#\d+ 0x[0-9a-fA-F]+ in (\S+) ([^\s:]+:\d+)')
+_UBSAN_RE      = re.compile(r'([^\s:]+:\d+:\d+): runtime error: (.+)')
+
+_LCOV_MAJOR = None
+def _lcov_major() -> int:
+    """Cached lcov major version. `--parallel` is lcov 2.x only; on 1.x it errors
+    out and silently yields zero coverage (the bug this guards against)."""
+    global _LCOV_MAJOR
+    if _LCOV_MAJOR is None:
+        try:
+            out = subprocess.run(['lcov', '--version'], capture_output=True,
+                                 text=True, timeout=5).stdout
+            m = re.search(r'LCOV version (\d+)', out)
+            _LCOV_MAJOR = int(m.group(1)) if m else 1
+        except Exception:
+            _LCOV_MAJOR = 1
+    return _LCOV_MAJOR
+
 # File:line extraction regexes for AFL-style source coverage tracking.
 # open5GS: "message.c:1381" or "(../lib/sbi/message.c:1381)"
 _OPEN5GS_FILE_LINE_RE = re.compile(r'([a-zA-Z0-9_-]+\.c):(\d+)')
@@ -1369,7 +1391,48 @@ class NfMonitor:
         self._k8s_crash_log_cache = previous_lines + current_lines
         return self._k8s_crash_log_cache
 
+    def _sanitizer_signature(self, fresh_sec: float = 180.0) -> Optional[str]:
+        """Return a signature from a recent ASAN/UBSan report, if any.
+
+        With an ASAN build run fatal (abort_on_error=1), a memory bug kills the NF;
+        the report is written to <log_dir>/asan.<pid> (not the NF log). We read the
+        newest such file (if written within fresh_sec) and build a signature like
+        'heap-buffer-overflow in <func> (file:line)'. Returns None on a plain build
+        (no sanitizer files) so callers fall back to the NF-log fatal scan.
+        """
+        import glob as _glob
+        try:
+            log_dir = os.path.dirname(self._log_path)
+        except Exception:
+            return None
+        if not log_dir:
+            return None
+        cands = _glob.glob(os.path.join(log_dir, 'asan.*')) + \
+                _glob.glob(os.path.join(log_dir, 'ubsan.*'))
+        if not cands:
+            return None
+        try:
+            newest = max(cands, key=os.path.getmtime)
+            if time.time() - os.path.getmtime(newest) > fresh_sec:
+                return None   # stale report from an earlier crash
+            with open(newest, errors='ignore') as f:
+                text = f.read(20000)
+        except Exception:
+            return None
+        m = _ASAN_ERR_RE.search(text)
+        if m:
+            fr = _ASAN_FRAME_RE.search(text)
+            return (f'{m.group(1)} in {fr.group(1)} ({fr.group(2)})'
+                    if fr else f'AddressSanitizer: {m.group(1)}')
+        u = _UBSAN_RE.search(text)
+        if u:
+            return f'UBSan: {u.group(2).strip()[:80]} ({u.group(1)})'
+        return None
+
     def get_crash_signature(self, n: int = 150) -> str:
+        san = self._sanitizer_signature()   # ASAN/UBSan report → rich signature
+        if san:
+            return san
         lines = (self._k8s_crash_lines()
                  if self._core == self.FREE5GC and self._runtime == 'k8s'
                  else self._tail_log(n))
@@ -1724,18 +1787,17 @@ class NfMonitor:
         fd, info_file = tempfile.mkstemp(suffix='.info', prefix='nf_gcov_')
         os.close(fd)
         try:
-            r = subprocess.run(
-                [
-                    'lcov', '--capture',
-                    '--directory',      self._gcov_gcda_dir,
-                    '--base-directory', self._gcov_src_dir,
-                    '--output-file',    info_file,
-                    '--gcov-tool',      'gcov',
-                    '--ignore-errors',  'source,gcov',
-                    '--parallel',       # lcov 2.x: run gcov instances concurrently
-                ],
-                capture_output=True, text=True, timeout=30,
-            )
+            _cmd = [
+                'lcov', '--capture',
+                '--directory',      self._gcov_gcda_dir,
+                '--base-directory', self._gcov_src_dir,
+                '--output-file',    info_file,
+                '--gcov-tool',      'gcov',
+                '--ignore-errors',  'source,gcov',
+            ]
+            if _lcov_major() >= 2:
+                _cmd.append('--parallel')   # lcov 2.x only; errors on 1.x
+            r = subprocess.run(_cmd, capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 return []
 
@@ -1756,9 +1818,15 @@ class NfMonitor:
                 pass
 
     def _parse_lcov_info(self, info_file: str) -> List[Tuple[str, int]]:
-        """Parse lcov .info file; return (basename, lineno) pairs with count > 0."""
+        """Parse lcov .info; return (basename, lineno) pairs with count > 0.
+
+        Also tallies LF/LH (lines found/hit) and FNF/FNH (functions found/hit) and
+        caches a summary dict on self._gcov_summary (line%/func% with totals) for
+        the dashboard — computed from the same .info, so no extra lcov cost.
+        """
         covered: List[Tuple[str, int]] = []
         current_file = ''
+        lf = lh = fnf = fnh = 0
         try:
             with open(info_file) as f:
                 for raw in f:
@@ -1775,9 +1843,31 @@ class NfMonitor:
                                     covered.append((current_file, lineno))
                             except ValueError:
                                 pass
+                    elif line.startswith('LF:'):
+                        try: lf += int(line[3:])
+                        except ValueError: pass
+                    elif line.startswith('LH:'):
+                        try: lh += int(line[3:])
+                        except ValueError: pass
+                    elif line.startswith('FNF:'):
+                        try: fnf += int(line[4:])
+                        except ValueError: pass
+                    elif line.startswith('FNH:'):
+                        try: fnh += int(line[4:])
+                        except ValueError: pass
         except OSError:
             pass
+        self._gcov_summary = {
+            'lines_covered': lh, 'lines_total': lf,
+            'line_pct': round(100.0 * lh / lf, 1) if lf else None,
+            'funcs_covered': fnh, 'funcs_total': fnf,
+            'func_pct': round(100.0 * fnh / fnf, 1) if fnf else None,
+        }
         return covered
+
+    def gcov_coverage_summary(self) -> Optional[Dict]:
+        """Cached line/function coverage from the last lcov read (dashboard)."""
+        return getattr(self, '_gcov_summary', None)
 
     @property
     def gcov_coverage_count(self) -> int:
@@ -1819,7 +1909,8 @@ class NfMonitor:
                 return True
             except PermissionError:
                 r = subprocess.run(['sudo', '-n', 'kill', '-USR2', pid],
-                                   capture_output=True, timeout=5)
+                                   stdin=subprocess.DEVNULL, capture_output=True,
+                                   timeout=5, start_new_session=True)  # keep sudo off our tty
                 return r.returncode == 0
         except Exception:
             return False

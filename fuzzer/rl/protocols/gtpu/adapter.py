@@ -800,7 +800,10 @@ class GtpuAdapter(ProtocolAdapter):
         else:
             log_path = kwargs.get('nf_log') or self._resolve_upf_log(core)
             self._monitor = NfMonitor(core=core, primary_nf='UPF',
-                                      protocol='sbi', log_path=log_path)
+                                      protocol='sbi', log_path=log_path,
+                                      bin_dir=kwargs.get('bin_dir'),
+                                      gcov_gcda_dir=kwargs.get('gcov_gcda_dir'),
+                                      gcov_src_dir=kwargs.get('gcov_src_dir'))
 
         # BEGIN PHASE1_GTPU_KERNEL_MONITOR — opt-in, free5GC/k8s GTP-U ONLY.
         # No changes to NfMonitor, PPO reward, crash detection, scenarios or Open5GS.

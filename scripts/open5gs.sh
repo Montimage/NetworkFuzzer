@@ -45,6 +45,11 @@ VERSION="${2:-}"
 GCOV_BUILD=0
 for _arg in "$@"; do [[ "$_arg" == "--gcov" ]] && GCOV_BUILD=1; done
 
+# --no-asan flag: build/run a plain (no-sanitizer) variant in a SEPARATE dir so
+# the ASAN and plain builds coexist (fuzz with or without ASAN without rebuilding).
+NO_ASAN=0
+for _arg in "$@"; do [[ "$_arg" == "--no-asan" ]] && NO_ASAN=1; done
+
 if [[ -z "$VERSION" || "$VERSION" == "--gcov" ]]; then
     echo "  Fetching latest open5GS version from GitHub ..."
     VERSION="$(_latest_version)"
@@ -55,11 +60,19 @@ if [[ -z "$VERSION" || "$VERSION" == "--gcov" ]]; then
     echo "  Latest version: ${VERSION}"
 fi
 
-BUILD_DIR="${OPEN5GS_DIR}/build_${VERSION}"
+# Each build variant lives in its own suffixed dir (with its own logs/pids) so
+# ASAN (default), plain (--no-asan) and gcov (--gcov) coexist. Pass the same flag
+# on start/stop/restart to target the matching variant.
+SAN_SUFFIX=""
+if   (( GCOV_BUILD )); then SAN_SUFFIX="-gcov"
+elif (( NO_ASAN ));    then SAN_SUFFIX="-plain"
+fi
+
+BUILD_DIR="${OPEN5GS_DIR}/build_${VERSION}${SAN_SUFFIX}"
 BIN_DIR="${BUILD_DIR}/src"
 CFG_DIR="${BUILD_DIR}/configs/open5gs"
-LOG_DIR="/tmp/open5gs-${VERSION}-logs"
-PID_DIR="/tmp/open5gs-${VERSION}-pids"
+LOG_DIR="/tmp/open5gs-${VERSION}${SAN_SUFFIX}-logs"
+PID_DIR="/tmp/open5gs-${VERSION}${SAN_SUFFIX}-pids"
 
 # gcov artefacts
 GCOV_SO="${BUILD_DIR}/gcov_ctrl.so"
@@ -292,6 +305,38 @@ _install_deps() {
     apt-get install -y "${missing[@]}"
 }
 
+# Patch src/main.c so the NF's SIGUSR2 handler flushes gcov counters live.
+# Idempotent (keyed on a marker). The NF binary has the real libgcov runtime, so
+# calling __gcov_dump() from its own signal thread works where an LD_PRELOAD can't.
+_patch_gcov_live_dump() {
+    local f="${OPEN5GS_DIR}/src/main.c"
+    [[ -f "$f" ]] || return 0
+    python3 - "$f" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+if "NETWORKFUZZER-GCOV-LIVE-DUMP" in s:
+    raise SystemExit(0)
+anchor = "static int check_signal(int signum)"
+decl = ("/* NETWORKFUZZER-GCOV: weak so non-coverage builds link (then NULL). */\n"
+        "extern void __gcov_dump(void) __attribute__((weak));\n\n")
+old = ("    case SIGUSR2:\n"
+       "        talloc_report_full(__ogs_talloc_core, stderr);\n"
+       "        break;")
+new = ("    case SIGUSR2:\n"
+       "        /* NETWORKFUZZER-GCOV-LIVE-DUMP: flush gcov counters live on a\n"
+       "         * --coverage build (real runtime; weak -> NULL otherwise). */\n"
+       "        if (__gcov_dump) { __gcov_dump(); break; }\n"
+       "        talloc_report_full(__ogs_talloc_core, stderr);\n"
+       "        break;")
+if anchor in s and old in s:
+    s = s.replace(anchor, decl + anchor, 1).replace(old, new, 1)
+    open(p, "w").write(s)
+    print("  [gcov] patched src/main.c for live __gcov_dump on SIGUSR2")
+else:
+    print("  [gcov] WARNING: could not patch src/main.c (upstream changed?)", file=sys.stderr)
+PY
+}
+
 # ---------------------------------------------------------------------------
 # setup — clone, checkout version, build (ASAN by default; gcov with --gcov)
 # ---------------------------------------------------------------------------
@@ -327,6 +372,13 @@ cmd_setup() {
         git -C "${OPEN5GS_DIR}" reset --hard "origin/${VERSION}"
     fi
 
+    # gcov build: patch src/main.c so SIGUSR2 flushes gcov counters live (the NF's
+    # own signal thread can call __gcov_dump; an LD_PRELOAD cannot). Re-applied each
+    # setup because the reset --hard above reverts the working tree.
+    if (( GCOV_BUILD )); then
+        _patch_gcov_live_dump
+    fi
+
     # Configure with meson (reconfigure if build dir already exists)
     echo "  Configuring ${BUILD_DIR} ..."
     (
@@ -335,21 +387,26 @@ cmd_setup() {
             # ASAN conflicts with gcov (allocator init order); UBSan is compatible.
             # UBSan with halt_on_error=1 aborts on UB → pgrep detects the crash.
             _MESON_EXTRA=(-Db_coverage=true -Db_sanitize=undefined -Db_lundef=false)
+        elif (( NO_ASAN )); then
+            # Plain build: no sanitizer (faster, fewer findings — crashes only via
+            # process death). Lives in build_${VERSION}-plain.
+            _MESON_EXTRA=(-Db_sanitize=none)
         else
             _MESON_EXTRA=(-Db_sanitize=address,undefined -Db_lundef=false)
         fi
+        _BUILD_NAME="build_${VERSION}${SAN_SUFFIX}"   # suffixed so variants coexist
         if [[ -f "${BUILD_DIR}/build.ninja" ]]; then
-            meson setup "build_${VERSION}" \
+            meson setup "${_BUILD_NAME}" \
                 --buildtype=debug \
                 "${_MESON_EXTRA[@]}" \
-                --prefix="$(pwd)/install" \
+                --prefix="$(pwd)/install${SAN_SUFFIX}" \
                 --reconfigure
         else
-            mkdir -p "build_${VERSION}"
-            meson setup "build_${VERSION}" \
+            mkdir -p "${_BUILD_NAME}"
+            meson setup "${_BUILD_NAME}" \
                 --buildtype=debug \
                 "${_MESON_EXTRA[@]}" \
-                --prefix="$(pwd)/install"
+                --prefix="$(pwd)/install${SAN_SUFFIX}"
         fi
     )
 
@@ -371,7 +428,7 @@ cmd_setup() {
     if [[ -n "${SUDO_USER:-}" ]]; then
         echo "  Fixing build directory ownership → ${SUDO_USER} ..."
         chown -R "${SUDO_USER}:${SUDO_USER}" "${BUILD_DIR}"
-        chown -R "${SUDO_USER}:${SUDO_USER}" "${OPEN5GS_DIR}/install" 2>/dev/null || true
+        chown -R "${SUDO_USER}:${SUDO_USER}" "${OPEN5GS_DIR}/install${SAN_SUFFIX}" 2>/dev/null || true
     fi
 
     echo ""
@@ -443,11 +500,22 @@ cmd_start() {
         echo "  UBSan     : halt_on_error=1 (log: ${LOG_DIR}/ubsan.*)"
         echo "  Core dumps: enabled ($(cat /proc/sys/kernel/core_pattern))"
     else
-        # ASAN: log crashes to file, don't halt so all NFs keep running
-        # detect_odr_violation=0: suppress freeDiameter false positive (multiple .fdx plugins
-        # each define fd_ext_depends; ASAN flags it as ODR violation but it is harmless).
-        export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=0:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
-        export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=0:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+        # ASAN run mode. ASAN_ABORT=1 (default, for fuzzing): a sanitizer error is
+        # FATAL (SIGABRT) → the NF dies → the fuzzer's process-death detection counts
+        # it as a crash, saves a reproducer, and restarts (option A). The ASAN report
+        # lands in ${LOG_DIR}/asan.<pid>; the monitor reads it for the crash signature.
+        # ASAN_ABORT=0: log-and-continue (keep all NFs alive; errors not fatal).
+        # detect_odr_violation=0: suppress freeDiameter false positive (multiple .fdx
+        # plugins each define fd_ext_depends; harmless).
+        _ASAN_ABORT="${ASAN_ABORT:-1}"
+        if [[ "$_ASAN_ABORT" == "1" ]]; then
+            export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:halt_on_error=1:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
+            export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+            echo "  ASAN      : abort_on_error=1 (sanitizer errors are fatal → counted as crashes)"
+        else
+            export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=0:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
+            export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=0:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+        fi
     fi
 
     for nf in "${NFS[@]}"; do

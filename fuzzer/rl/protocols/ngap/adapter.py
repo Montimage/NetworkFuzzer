@@ -321,7 +321,9 @@ class NgapAdapter(ProtocolAdapter):
                  amf_log:  str = '/var/log/open5gs/amf.log',
                  core:     str = 'open5gs',
                  bin_dir:  Optional[str] = None,
-                 go_cover_dir: Optional[str] = None):
+                 go_cover_dir: Optional[str] = None,
+                 gcov_gcda_dir: Optional[str] = None,
+                 gcov_src_dir:  Optional[str] = None):
         self._gnb_id   = gnb_id
         self._plmn_mcc = plmn_mcc
         self._plmn_mnc = plmn_mnc
@@ -330,6 +332,7 @@ class NgapAdapter(ProtocolAdapter):
         self._monitor  = NfMonitor(
             core=core, primary_nf='AMF', log_path=amf_log,
             protocol='ngap', bin_dir=bin_dir, go_cover_dir=go_cover_dir,
+            gcov_gcda_dir=gcov_gcda_dir, gcov_src_dir=gcov_src_dir,
         )
         # Go coverage-guided reward (free5GC/ella AMF) — same machinery as the
         # SBI adapter.  Active only when a GOCOVERDIR with a covmeta is present.

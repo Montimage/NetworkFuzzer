@@ -10,6 +10,9 @@ import struct
 import socket
 import time
 import random
+import json
+import glob
+import logging
 from typing import List, Dict, Any, Tuple, Optional
 
 import sys
@@ -24,6 +27,10 @@ from fuzzer.rl.base.protocol_adapter import (
     HealthCheckResult,
     register_protocol,
 )
+# Reuse the shared payload catalogue so DICOM and 5G draw from the same set.
+from fuzzer.rl.base.generic_env import GENERIC_PAYLOADS
+
+logger = logging.getLogger(__name__)
 
 
 # =============================================================================
@@ -74,9 +81,20 @@ MAX_PDU_LENGTH_VALUES = [16384, 32768, 65536, 0, 1, 100, 0x7FFFFFFF, 0xFFFFFFFF]
 class DicomAdapter(ProtocolAdapter):
     """DICOM protocol adapter for RL fuzzing."""
 
-    def __init__(self, called_ae: str = "ORTHANC", calling_ae: str = "FUZZER"):
+    def __init__(self, called_ae: str = "ORTHANC", calling_ae: str = "FUZZER",
+                 seed_dir: Optional[str] = None):
         self.called_ae = called_ae.encode() if isinstance(called_ae, str) else called_ae
         self.calling_ae = calling_ae.encode() if isinstance(calling_ae, str) else calling_ae
+        # --- Transport/novelty state owned by the adapter (DICOM runs its own
+        # single-association multi-PDU exchange via execute_sequence, below) ---
+        self._corpus_idx: int = 0
+        self._consecutive_busy: int = 0
+        self._seen_mutation_keys: set = set()   # hang-dedup buckets
+        self._hang_counts: Dict[str, int] = {}  # diminishing per-action hang reward
+        self._skipped_duplicates: int = 0
+        self._seeds: List[Dict[str, Any]] = []
+        if seed_dir:
+            self._load_seeds(seed_dir)
 
     @property
     def protocol_name(self) -> str:
@@ -1093,3 +1111,372 @@ class DicomAdapter(ProtocolAdapter):
             reward += 8.0 * len(payload_injections)
 
         return reward
+
+    # =========================================================================
+    # Engine hooks — DICOM owns its action space, transport and corpus format.
+    # GenericFuzzEnv calls these (all optional/guarded) so DICOM runs on the
+    # single shared RL engine instead of a forked env. See generic_env.py.
+    # =========================================================================
+
+    def build_actions(self, env) -> List[Tuple[str, Dict[str, Any]]]:
+        """DICOM action space (semantic / state / payload / combo), by mode.
+
+        Replaces the generic 5G action builder for DICOM so the 5G-only
+        categories (seq_payload, scenario, body_fuzz, …) are not emitted.
+        """
+        actions: List[Tuple[str, Dict[str, Any]]] = []
+        semantic_fields   = self.get_semantic_fields()
+        state_transitions = self.get_state_transitions()
+        payload_targets   = self.get_payload_targets()
+        mode = getattr(env, 'mode', 'hybrid')
+
+        if mode in ("semantic", "hybrid"):
+            for fd in semantic_fields:
+                for val in self.get_mutation_values(fd.name):
+                    actions.append(("semantic", {"field": fd.name, "value": val}))
+
+        if mode in ("state", "hybrid"):
+            for t in state_transitions:
+                actions.append(("state", {"sequence": t.name,
+                                          "messages": t.message_sequence,
+                                          "flood": t.flood}))
+
+        if mode in ("aggressive", "hybrid"):
+            for target in payload_targets:
+                for payload_type in GENERIC_PAYLOADS:
+                    actions.append(("payload", {"target": target.name,
+                                                "payload_type": payload_type}))
+
+        if mode == "hybrid" and semantic_fields and state_transitions:
+            invalid_states = [t for t in state_transitions if not t.is_valid]
+            for fd in semantic_fields[:3]:
+                for val in self.get_mutation_values(fd.name)[:3]:
+                    for st in invalid_states[:3]:
+                        actions.append(("combo", {"field": fd.name, "value": val,
+                                                  "sequence": st.name,
+                                                  "messages": st.message_sequence,
+                                                  "flood": st.flood}))
+        return actions
+
+    def novelty_snapshot(self) -> Dict[str, Any]:
+        """Dashboard novelty signal for DICOM: distinct semantic hang buckets."""
+        return {"novel_states": len(self._seen_mutation_keys),
+                "novel_trajectories": 0}
+
+    def seed_fields(self) -> Optional[Dict[str, Any]]:
+        """~15% of episodes, start fields from a loaded seed corpus entry."""
+        if self._seeds and random.random() < 0.15:
+            return dict(random.choice(self._seeds))
+        return None
+
+    def _load_seeds(self, seed_dir: str):
+        """Load seed field dicts from *.json corpus sidecars under seed_dir."""
+        patterns = [
+            os.path.join(seed_dir, "*.json"),
+            os.path.join(seed_dir, "hangs", "*.json"),
+            os.path.join(seed_dir, "crashes", "*.json"),
+        ]
+        for pat in patterns:
+            for path in glob.glob(pat):
+                try:
+                    with open(path) as f:
+                        data = json.load(f)
+                    if data.get("fields"):
+                        self._seeds.append(data["fields"])
+                except Exception:
+                    pass
+        if self._seeds:
+            logger.info("[seeds] Loaded %d seed field dicts from %s",
+                        len(self._seeds), seed_dir)
+
+    def execute_sequence(self, env, action_type: str,
+                         action_params: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+        """DICOM transport: apply the mutation, pick the PDU sequence, run the
+        single-association multi-PDU exchange, and save a corpus entry on
+        crash/hang. Operates on the shared env's field/payload/counter state."""
+        info = {"action_type": action_type, "response": "none",
+                "crash": False, "hang": False}
+        if not env.target_host:
+            return 0.0, info
+
+        # Apply mutation / payload
+        if action_type == "semantic":
+            env.current_fields[action_params["field"]] = action_params["value"]
+            info["mutation"] = f"{action_params['field']}={action_params['value']}"
+        elif action_type == "payload":
+            payload_type = action_params["payload_type"]
+            target = action_params["target"]
+            env.current_payloads[target] = random.choice(GENERIC_PAYLOADS[payload_type])
+            info["payload"] = f"{payload_type}->{target}"
+        elif action_type == "combo":
+            env.current_fields[action_params["field"]] = action_params["value"]
+            info["mutation"] = f"{action_params['field']}={action_params['value']}"
+
+        # Determine the message sequence
+        flood_mode = False
+        if action_type in ("state", "combo"):
+            messages = action_params.get("messages", self.get_message_types()[:1])
+            info["sequence"] = action_params.get("sequence", "default")
+            flood_mode = action_params.get("flood", False)
+        elif action_type == "payload":
+            # Route dataset-level payloads (patient_name, sop_instance_uid) into
+            # the DIMSE command that actually carries them (C-FIND / C-STORE).
+            target = action_params["target"]
+            preferred_seq = None
+            for pt in self.get_payload_targets():
+                if pt.name == target and getattr(pt, "preferred_sequence", None):
+                    preferred_seq = pt.preferred_sequence
+                    break
+            messages = None
+            if preferred_seq:
+                for t in self.get_state_transitions():
+                    if t.name == preferred_seq:
+                        messages = t.message_sequence
+                        flood_mode = t.flood
+                        info["sequence"] = t.name
+                        break
+                else:
+                    preferred_seq = None
+            if not preferred_seq:
+                valid = [t for t in self.get_state_transitions() if t.is_valid]
+                messages = min(valid, key=lambda t: len(t.message_sequence)).message_sequence
+        else:
+            # Default: shortest valid sequence (avoids release_rq false timeouts).
+            valid = [t for t in self.get_state_transitions() if t.is_valid]
+            messages = (min(valid, key=lambda t: len(t.message_sequence)).message_sequence
+                        if valid else self.get_message_types()[:1])
+
+        reward, exec_info = self._send_sequence(env, messages, flood_mode=flood_mode,
+                                                action_type=action_type)
+        info.update(exec_info)
+
+        # Corpus saving (one entry per novel semantic hang bucket; every crash).
+        if info.get("crash"):
+            self._save_corpus_entry(env, "crash", reward, info)
+        elif info.get("hang"):
+            if self._is_novel_hang(info):
+                self._save_corpus_entry(env, "hang", reward, info)
+            else:
+                self._skipped_duplicates += 1
+                env._skipped_duplicates = getattr(env, "_skipped_duplicates", 0) + 1
+        return reward, info
+
+    def _send_sequence(self, env, message_types: List[str],
+                       flood_mode: bool = False,
+                       action_type: str = "unknown") -> Tuple[float, Dict[str, Any]]:
+        """Send a DICOM PDU sequence on one association; classify hang vs busy."""
+        info = {"responses": [], "response": "none", "crash": False,
+                "hang": False, "response_time_ms": 0}
+        total_reward = 0.0
+        conn_params = self.get_connection_params()
+        sent_pdus: List[Tuple[str, bytes]] = []
+        recv_pdus: List[Tuple[str, bytes]] = []
+
+        try:
+            if conn_params.get('socket_type') == 'udp':
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if conn_params.get('tcp_nodelay') and conn_params.get('socket_type') != 'udp':
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(5.0)
+            sock.connect((env.target_host, env.target_port))
+
+            n_msgs = len(message_types)
+            for i, msg_type in enumerate(message_types):
+                is_last = (i == n_msgs - 1)
+                message = self.build_message(
+                    message_type=msg_type,
+                    fields=env.current_fields,
+                    payloads={k: v for k, v in env.current_payloads.items() if v is not None},
+                )
+                sent_pdus.append((msg_type, message))
+                t_start = time.monotonic()
+
+                try:
+                    sock.sendall(message)
+                except (BrokenPipeError, ConnectionResetError):
+                    info["responses"].append({"message": msg_type, "response": "closed",
+                                              "time_ms": (time.monotonic() - t_start) * 1000})
+                    info["response"] = "closed"
+                    break
+
+                # Per-PDU timeout: last/ASSOC get a full 4s window; flood
+                # intermediates 0.3s; other intermediates 1.5s (aborts ~300ms).
+                is_assoc = (i == 0)
+                if is_last or is_assoc:
+                    recv_timeout = 4.0
+                elif flood_mode:
+                    recv_timeout = 0.3
+                else:
+                    recv_timeout = 1.5
+                sock.settimeout(recv_timeout)
+
+                try:
+                    resp_data = sock.recv(4096)
+                    resp_time = (time.monotonic() - t_start) * 1000
+                    if not resp_data:
+                        parsed = {"type": "closed", "success": False}
+                    else:
+                        parsed = self.parse_response(resp_data)
+                        recv_pdus.append((msg_type, resp_data))
+                    info["responses"].append({"message": msg_type,
+                                              "response": parsed.get("type", "unknown"),
+                                              "time_ms": resp_time,
+                                              "recv_bytes": len(resp_data) if resp_data else 0})
+                    info["response"] = parsed.get("type", "unknown")
+                    info["response_time_ms"] = resp_time
+                    total_reward += self.compute_reward(
+                        response=parsed, response_time_ms=resp_time,
+                        field_mutations=env.current_fields,
+                        payload_injections={k: v for k, v in env.current_payloads.items() if v})
+                    if parsed.get("success"):
+                        env.counters["successes"] += 1
+
+                except socket.timeout:
+                    elapsed_ms = (time.monotonic() - t_start) * 1000
+                    if not is_last and flood_mode:
+                        info["responses"].append({"message": msg_type,
+                                                  "response": "flood_continue",
+                                                  "time_ms": elapsed_ms})
+                        continue
+
+                    import select as _select
+                    try:
+                        rd, _, ex = _select.select([sock], [], [sock], 0.1)
+                        if ex:
+                            socket_alive = False
+                        elif rd:
+                            peek = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                            socket_alive = len(peek) > 0
+                        else:
+                            socket_alive = True
+                    except Exception:
+                        socket_alive = False
+
+                    # Real DICOM hang requires getting past the ASSOC stage; a
+                    # timeout on ASSOC_RQ with socket alive is server overload.
+                    got_past_assoc = any(
+                        r["response"] in ("accept", "pdata", "release")
+                        for r in info["responses"])
+
+                    if socket_alive and not got_past_assoc:
+                        info["responses"].append({"message": msg_type,
+                                                  "response": "server_busy",
+                                                  "time_ms": elapsed_ms})
+                        info["response"] = "server_busy"
+                        info["response_time_ms"] = elapsed_ms
+                        info["hang"] = False
+                        info["server_busy"] = True
+                        self._consecutive_busy += 1
+                        time.sleep(min(0.5 * self._consecutive_busy, 5.0))
+                    else:
+                        self._consecutive_busy = 0
+                        label = "true_hang" if socket_alive else "timeout"
+                        info["responses"].append({"message": msg_type, "response": label,
+                                                  "time_ms": elapsed_ms})
+                        info["response"] = label
+                        info["response_time_ms"] = elapsed_ms
+                        info["hang"] = socket_alive
+                        if socket_alive:
+                            env.counters["hangs"] += 1
+                            n = self._hang_counts.get(action_type, 0)
+                            self._hang_counts[action_type] = n + 1
+                            total_reward += (80.0 if n == 0 else 40.0 if n == 1
+                                             else 15.0 if n < 10 else 3.0)
+                        else:
+                            total_reward += 5.0
+                    break
+
+            # Depth bonus: reward intermediate PDUs that drew valid responses.
+            depth_bonus = sum(3.0 for r in info["responses"]
+                              if r["response"] not in ("timeout", "true_hang",
+                                                       "closed", "flood_continue"))
+            if len(info["responses"]) > 1 and depth_bonus > 0:
+                total_reward += depth_bonus
+
+            # On hang, send A-ABORT so Orthanc tears down its stuck thread.
+            if info.get("hang"):
+                try:
+                    abort_pdu = struct.pack('>BBi', 0x07, 0, 4) + b'\x00\x00\x00\x00'
+                    sock.settimeout(0.5)
+                    sock.sendall(abort_pdu)
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            sock.close()
+
+        except ConnectionResetError:
+            info["response"] = "reset"
+            total_reward += 5.0
+        except ConnectionRefusedError:
+            info["response"] = "refused"
+            time.sleep(0.3)
+            health = self.check_health(env.target_host, env.target_port, timeout=2.0)
+            if not health.is_healthy:
+                info["crash"] = True
+                env.counters["crashes"] += 1
+                total_reward += 150.0
+        except Exception as e:
+            info["response"] = "error"
+            info["error"] = str(e)
+            env.counters["errors"] += 1
+            total_reward += 3.0
+
+        info["sent_pdus"] = sent_pdus
+        info["recv_pdus"] = recv_pdus
+        env.response_history.append(info["response"])
+        return total_reward, info
+
+    def _is_novel_hang(self, info: Dict[str, Any]) -> bool:
+        """One corpus entry per (action_type, mutation/payload/sequence) bucket."""
+        key = (f"{info.get('action_type', 'unknown')}:"
+               f"{info.get('mutation') or info.get('payload') or info.get('sequence') or '?'}")
+        if key in self._seen_mutation_keys:
+            return False
+        self._seen_mutation_keys.add(key)
+        return True
+
+    def _save_corpus_entry(self, env, kind: str, ep_reward: float,
+                           info: Dict[str, Any]) -> str:
+        """Write <dir>/<kind>s/<kind>_NNNN_<ts>.{bin,resp.bin,json}.
+
+        The .resp.bin holds server PDUs so C-FIND responses can be decoded
+        offline (pydicom) to extract leaked patient data.
+        """
+        base = env.crash_dir if kind == "crash" else env.hang_dir
+        if not base:
+            return ""
+        subdir = os.path.join(base, f"{kind}s")
+        os.makedirs(subdir, exist_ok=True)
+        ts = int(time.time())
+        stem = f"{kind}_{self._corpus_idx:04d}_{ts}"
+        self._corpus_idx += 1
+        env._corpus_saved = getattr(env, "_corpus_saved", 0) + 1
+
+        sent_pdus = info.get("sent_pdus", [])
+        raw = b"".join(p for _, p in sent_pdus) if sent_pdus else b""
+        if raw:
+            with open(os.path.join(subdir, f"{stem}.bin"), "wb") as f:
+                f.write(raw)
+        recv_pdus = info.get("recv_pdus", [])
+        if recv_pdus:
+            with open(os.path.join(subdir, f"{stem}.resp.bin"), "wb") as f:
+                f.write(b"".join(p for _, p in recv_pdus))
+
+        meta = {
+            "kind": kind, "index": self._corpus_idx - 1, "timestamp": ts,
+            "protocol": self.protocol_name, "action_type": info.get("action_type"),
+            "mutation": info.get("mutation"), "payload": info.get("payload"),
+            "sequence": info.get("sequence"), "response": info.get("response"),
+            "response_time_ms": info.get("response_time_ms"),
+            "episode_reward": ep_reward, "fields": dict(env.current_fields),
+            "sent_pdu_types": [pt for pt, _ in sent_pdus],
+            "sent_pdu_sizes": [len(p) for _, p in sent_pdus],
+            "exchanges": info.get("responses", []),
+        }
+        json_path = os.path.join(subdir, f"{stem}.json")
+        with open(json_path, "w") as f:
+            json.dump(meta, f, indent=2, default=str)
+        logger.warning("[CORPUS] Saved %s -> %s", kind, json_path)
+        return json_path

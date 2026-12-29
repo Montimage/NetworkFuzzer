@@ -246,6 +246,18 @@ class GenericFuzzEnv(gym.Env):
         # lines linger in the tail window is counted/saved once, not farmed.
         self._seen_panic_sigs: Set[str] = set()
 
+        # Number of crash/hang corpus files actually written (for the dashboard).
+        self._corpus_saved: int = 0
+
+        # Rolling log of every PDU sent since the target last (re)started, as
+        # (msg_type, hex).  Saved with a crash so a state-dependent bug can be
+        # reproduced by replaying the whole sequence against a fresh target
+        # (the UPF's session/FAR table is rebuilt by replaying the establishes).
+        # Cleared on restart (state resets).  Bounded to cap memory/file size.
+        from collections import deque as _deque
+        self._session_log: "Any" = _deque(
+            maxlen=int(os.environ.get("CRASH_HISTORY_MAX", "1000")))
+
         # Optional adapter-owned runtime state.  GTP-U/PFCP use this hook to
         # create their PFCP association/session and obtain a live TEID before the
         # action space and default semantic fields are built.  Guarded by hasattr
@@ -294,6 +306,10 @@ class GenericFuzzEnv(gym.Env):
     def _build_action_space(self):
         """Build action space based on mode and protocol.
 
+        Protocol-specific override: an adapter may define build_actions(env) to
+        supply its own action list (e.g. DICOM, whose action set differs from the
+        5G categories below). 5G adapters don't define it → the generic builder runs.
+
         Action categories, in order of expected exploration depth:
 
         seq_payload  NEW — invalid state sequence + payload injection.
@@ -320,6 +336,15 @@ class GenericFuzzEnv(gym.Env):
                      Expanded from top-3 to ALL invalid sequences.
         """
         self.actions: List[Tuple[str, Dict[str, Any]]] = []
+
+        _build_actions = getattr(self.adapter, 'build_actions', None)
+        if callable(_build_actions):
+            self.actions = _build_actions(self)
+            self.n_actions = len(self.actions)
+            self.action_space = spaces.Discrete(self.n_actions)
+            logger.info("Built %d actions via %s.build_actions",
+                        self.n_actions, self.adapter.protocol_name)
+            return
 
         semantic_fields   = self.adapter.get_semantic_fields()
         state_transitions = self.adapter.get_state_transitions()
@@ -607,6 +632,15 @@ class GenericFuzzEnv(gym.Env):
 
         if not self.target_host:
             return 0.0, info
+
+        # Protocol-specific transport override. Adapters whose wire protocol does
+        # not fit the generic reconnect-per-message (HTTP/2-style) loop — e.g.
+        # DICOM's single-association multi-PDU exchange with per-PDU timeouts and
+        # A-ABORT — implement execute_sequence() and own the whole send/recv path.
+        # 5G adapters don't define it, so this is a no-op for them.
+        _exec_seq = getattr(self.adapter, 'execute_sequence', None)
+        if callable(_exec_seq):
+            return _exec_seq(self, action_type, action_params)
 
         # Snapshot: take a shallow copy of field/payload state so we can restore
         # it after this action's mutations are applied and the sequence is sent.
@@ -1042,6 +1076,9 @@ class GenericFuzzEnv(gym.Env):
 
                 try:
                     self._sock_send(sock, message, conn_params)
+                    # Record for state-dependent crash reproduction (see __init__).
+                    if message:
+                        self._session_log.append((msg_type, message.hex()))
 
                     # Optional request-aware receive hook (PFCP/N4): discard
                     # unsolicited/late datagrams until the reply matches this
@@ -1478,13 +1515,22 @@ class GenericFuzzEnv(gym.Env):
                     "decoded": self._decode_messages(ctx_msgs),
                 }
 
+            # Full PDU history since the target last started.  Replaying this
+            # whole sequence against a fresh target rebuilds the server state
+            # (sessions/FARs) so state-dependent crashes reproduce, not just the
+            # self-contained ones captured by crash_trigger alone.
+            if self._session_log:
+                record["session_history"] = [[t, h] for (t, h) in self._session_log]
+
             with open(path, "w") as f:
                 json.dump(record, f, indent=2)
+            self._corpus_saved += 1
             logger.warning(
-                "CRASH CORPUS saved: %s  (sig=%r  trigger=%s  detection=%s)",
+                "CRASH CORPUS saved: %s  (sig=%r  trigger=%s  detection=%s  history=%d)",
                 path, sig,
                 [m for m, _ in trig_msgs],
                 info.get("response"),
+                len(self._session_log),
             )
         except Exception as e:
             logger.error("Failed to save crash corpus: %s", e)
@@ -1561,8 +1607,11 @@ class GenericFuzzEnv(gym.Env):
                     "messages": det_msgs,
                     "decoded": self._decode_messages(det_msgs),
                 }
+            if self._session_log:
+                record["session_history"] = [[t, h] for (t, h) in self._session_log]
             with open(path, "w") as f:
                 json.dump(record, f, indent=2)
+            self._corpus_saved += 1
             logger.warning(
                 "HANG CORPUS saved: %s  (sig=%r  trigger=%s)",
                 path, sig[:80], [m for m, _ in trig_msgs],
@@ -1857,13 +1906,21 @@ class GenericFuzzEnv(gym.Env):
     def _restart_server(self):
         """Run the restart command and wait up to 45s for the stack to become healthy."""
         import subprocess
+        # Server state resets on restart — start a fresh session-history log so a
+        # future crash's saved history only contains PDUs the new instance saw.
+        self._session_log.clear()
         logger.warning("Executing restart command: %s", self._restart_cmd)
         try:
             # The restart script manages its own log files — discard its stdout/stderr
             # here to avoid permission errors on system-owned log directories.
+            # Detach from the fuzzer's terminal: with sudoers `use_pty`, a sudo
+            # that sees our tty puts it in raw mode while the restart runs
+            # (garbling the live dashboard), and NFs started in our session
+            # would also receive the SIGINT when the user presses Ctrl-C.
             subprocess.Popen(self._restart_cmd, shell=True,
+                             stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             close_fds=True)
+                             close_fds=True, start_new_session=True)
         except Exception as e:
             logger.error("Restart command failed: %s", e)
             return
@@ -1951,6 +2008,19 @@ class GenericFuzzEnv(gym.Env):
 
         self.reset_state()
 
+        # Optional per-episode seed replay: an adapter may initialise fields from
+        # a saved seed corpus (e.g. DICOM). Default (no hook) = no seeding.
+        _seed_fields = getattr(self.adapter, 'seed_fields', None)
+        if callable(_seed_fields):
+            try:
+                seed_vals = _seed_fields()
+                if seed_vals:
+                    for k, v in seed_vals.items():
+                        if k in self.current_fields:
+                            self.current_fields[k] = v
+            except Exception:
+                pass
+
         # Log episode coverage summary BEFORE reset_episode() clears the counters
         _monitor = getattr(self.adapter, '_monitor', None)
         _gcov_enabled = _monitor is not None and getattr(_monitor, '_gcov_gcda_dir', None)
@@ -2002,6 +2072,25 @@ class GenericFuzzEnv(gym.Env):
         _gcov_before = _monitor.gcov_coverage_count if _gcov_enabled else 0
 
         reward, info = self._execute_action(action_type, action_params)
+
+        # Generic gcov sampling: for adapters that don't sample themselves (the
+        # SBI adapter does, in compute_reward), dump+read the primary NF's coverage
+        # here so gcov works for ALL protocols (PFCP/NGAP/GTP-U). Rate-limited
+        # internally by eval_every, so calling every step is cheap.
+        if _gcov_enabled and not getattr(self.adapter, '_self_samples_gcov', False):
+            try:
+                _nf = getattr(_monitor, '_primary_nf', '') or ''
+                # One-time per-campaign baseline reset: absorb previously covered
+                # lines so only paths reached DURING this campaign earn rewards.
+                if not getattr(self, '_gcov_campaign_reset_done', False):
+                    _monitor.gcov_campaign_reset()
+                    self._gcov_campaign_reset_done = True
+                _monitor.gcov_new_lines(
+                    nf_filter=(f'src/{_nf.lower()}' if _nf else None),
+                    dump_first=True,
+                    eval_every=int(os.environ.get('GCOV_EVAL_EVERY', '25')))
+            except Exception:
+                pass
 
         # gcov attribution: log which action unlocked new source lines.
         if _gcov_enabled:
@@ -2080,6 +2169,61 @@ class GenericFuzzEnv(gym.Env):
             key=lambda x: x[1]["reward"] / max(x[1]["count"], 1),
             reverse=True
         )[:top_n]
+
+    def metrics_snapshot(self) -> Dict[str, Any]:
+        """Novelty metrics for the dashboard, unified across protocols.
+
+        5G tracks state-token / trajectory novelty on the env; other engines
+        (e.g. DICOM) expose their own novelty signal via adapter.novelty_snapshot().
+        The adapter hook, when present, overrides the env defaults so the dashboard
+        shows a meaningful number for every protocol.
+        """
+        out: Dict[str, Any] = {
+            "novel_states": len(getattr(self, "_seen_state_tokens", None) or []),
+            "novel_trajectories": len(getattr(self, "_seen_trajectories", None) or []),
+        }
+        hook = getattr(self.adapter, "novelty_snapshot", None)
+        if callable(hook):
+            try:
+                out.update(hook() or {})
+            except Exception:
+                pass
+        return out
+
+    def coverage_snapshot(self) -> Optional[Dict[str, Any]]:
+        """gcov coverage for the dashboard, or None on a non-gcov run.
+
+        Returns {'lines': <campaign-cumulative covered (file,line) count>}. Only
+        populated when the adapter's monitor has a gcov build wired (gcov_gcda_dir)
+        — currently the SBI path. The covered-line count grows over the campaign
+        (AFL-edge-style); a true percent needs a source line total the monitor
+        does not track, so it is left to the viewer to show the count.
+        """
+        mon = getattr(self.adapter, '_monitor', None)
+        if mon is None or not getattr(mon, '_gcov_gcda_dir', None):
+            return None
+        out: Dict[str, Any] = {}
+        # Line/function % + totals from the last lcov read (cheap, cached).
+        try:
+            summ = mon.gcov_coverage_summary()
+        except Exception:
+            summ = None
+        if summ:
+            out.update({
+                "line_pct":    summ.get("line_pct"),
+                "lines":       summ.get("lines_covered"),
+                "lines_total": summ.get("lines_total"),
+                "func_pct":    summ.get("func_pct"),
+                "funcs":       summ.get("funcs_covered"),
+                "funcs_total": summ.get("funcs_total"),
+            })
+        # Fallback: campaign-cumulative covered-line count (reward set).
+        try:
+            if out.get("lines") is None:
+                out["lines"] = int(mon.gcov_coverage_count)
+        except Exception:
+            pass
+        return out or None
 
     def close(self):
         if self._sock is not None:

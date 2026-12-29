@@ -297,6 +297,14 @@ Examples:
     # Seed corpus
     parser.add_argument("--seed-dir", type=str, default=None,
                         help="Directory with prior corpus .json files to seed field mutations")
+    parser.add_argument("--stats-file", type=str, default=None,
+                        help="Write live dashboard stats to this JSON file (default: "
+                             "fuzzer/data/dashboard/<protocol>-<port>.json). Read it with "
+                             "`python -m fuzzer.dashboard.viewer <file>`.")
+    parser.add_argument("--no-dashboard", dest="dashboard", action="store_false",
+                        help="Disable the live dashboard (by default it renders in-place "
+                             "in the terminal, AFL++ style, when stdout is a TTY).")
+    parser.set_defaults(dashboard=True)
 
     args = parser.parse_args()
 
@@ -423,10 +431,17 @@ Examples:
     # Get protocol adapter
     try:
         adapter_kwargs = {}
+        # Shared gcov dirs (open5GS --gcov build) — used by sbi/pfcp/ngap/gtpu so
+        # source-level line+function coverage works for ALL 5G protocols.
+        _gcov_gcda = getattr(args, 'gcov_gcda_dir', None)
+        _gcov_src = getattr(args, 'gcov_src_dir', None)
+        if _gcov_gcda and not _gcov_src:
+            _gcov_src = os.path.dirname(_gcov_gcda.rstrip('/'))
         if args.protocol.lower() == "dicom":
             adapter_kwargs = {
                 "called_ae": args.called_ae,
                 "calling_ae": args.calling_ae,
+                "seed_dir": args.seed_dir,
             }
         elif args.protocol.lower() in ("ngap", "ngap_nas"):
             # Go coverage-guided reward for the AMF (free5GC): --go-cover-dir, else
@@ -445,16 +460,12 @@ Examples:
                 "core":     args.core,
                 "bin_dir":  _bin_dir,
                 "go_cover_dir": _go_cover,
+                "gcov_gcda_dir": _gcov_gcda,
+                "gcov_src_dir":  _gcov_src,
             }
         elif args.protocol.lower() == "sbi":
             extra = [n.strip().upper() for n in args.extra_nfs.split(',')
                      if n.strip()] if args.extra_nfs else []
-            # Auto-derive gcov_src_dir as parent of gcov_gcda_dir when not set
-            _gcov_src = getattr(args, 'gcov_src_dir', None)
-            _gcov_gcda = getattr(args, 'gcov_gcda_dir', None)
-            if _gcov_gcda and not _gcov_src:
-                import os as _os
-                _gcov_src = _os.path.dirname(_gcov_gcda.rstrip('/'))
             # Go coverage-guided reward (free5GC): use --go-cover-dir, else
             # auto-derive from the newest /tmp/free5gc-*-cov/<nf> if it exists
             # (i.e. a start-cover NF is running).  Inactive otherwise.
@@ -495,6 +506,8 @@ Examples:
                 "runtime":       "k8s" if _free5gc_k8s else "local",
                 "kubeconfig":    _kubeconfig,
                 "k8s_namespace": args.k8s_up_namespace,
+                "gcov_gcda_dir": _gcov_gcda,
+                "gcov_src_dir":  _gcov_src,
                 # Fake-SMF identity (Node ID / F-SEID), decoupled from --target-host
                 # (the UPF's N4 address).  None keeps the legacy behaviour.
                 "cp_ip":         args.pfcp_cp_ip,
@@ -517,6 +530,9 @@ Examples:
                 "target_host":        args.target_host or "127.0.0.1",
                 "target_port":        args.target_port or 2152,
                 "core":               args.core,
+                "bin_dir":            _bin_dir,
+                "gcov_gcda_dir":      _gcov_gcda,
+                "gcov_src_dir":       _gcov_src,
                 "nf_log":             args.nf_log or None,
                 "free5gc_runtime":    args.free5gc_runtime,
                 "kubeconfig":         _kubeconfig,
@@ -693,42 +709,35 @@ Examples:
             label += (" " if label else "") + f"scenarios={scenario_filter}"
         print(f"Action filter: {label}")
 
-    # DICOM uses its own self-contained env (dicom_env.DicomFuzzEnv) with the
-    # DICOM-tuned execution loop (flood mode, per-PDU adaptive timeouts, payload
-    # routing, seed corpus). All other protocols (NGAP/PFCP/GTP-U/SBI/NAS/ella)
-    # use the 5G/generic engine (generic_env.GenericFuzzEnv) with its stateful
-    # chains, spec mutations, deferred-state hooks and process-death crash
-    # promotion. Kept as separate classes so the two engines never conflict.
+    # Single engine for all protocols: GenericFuzzEnv owns the RL/gym loop,
+    # novelty, corpus infra, restart and dashboard; protocol specifics live in
+    # the adapter. DICOM's bespoke transport (single-association multi-PDU,
+    # per-PDU timeouts, A-ABORT, payload routing, seed corpus, .bin/.resp.bin
+    # corpus) is provided by DicomAdapter's build_actions/execute_sequence/
+    # seed_fields/novelty_snapshot hooks — see protocols/dicom/adapter.py.
+    env_kwargs = dict(
+        adapter=adapter,
+        target_host=args.target_host,
+        target_port=target_port,
+        max_steps=args.max_steps,
+        mode=args.mode,
+        recv_timeout=args.recv_timeout,
+        connect_timeout=args.connect_timeout,
+        inter_step_delay=args.inter_step_delay,
+        persistent_conn=args.persistent_conn,
+        scenario_filter=scenario_filter,
+        api_filter=api_filter,
+        seq_reward=args.seq_reward,
+        anneal_steps=(args.anneal_steps if args.anneal_steps is not None
+                      else args.timesteps),
+        no_spec_mutations=args.no_spec_mutations,
+        no_stateful_chains=args.no_stateful_chains,
+    )
     if args.protocol == 'dicom':
-        from fuzzer.rl.base.dicom_env import DicomFuzzEnv
-        env = DicomFuzzEnv(
-            adapter=adapter,
-            target_host=args.target_host,
-            target_port=target_port,
-            max_steps=args.max_steps,
-            mode=args.mode,
-            corpus_dir=args.output_dir,
-            seed_dir=args.seed_dir,
-        )
-    else:
-        env = GenericFuzzEnv(
-            adapter=adapter,
-            target_host=args.target_host,
-            target_port=target_port,
-            max_steps=args.max_steps,
-            mode=args.mode,
-            recv_timeout=args.recv_timeout,
-            connect_timeout=args.connect_timeout,
-            inter_step_delay=args.inter_step_delay,
-            persistent_conn=args.persistent_conn,
-            scenario_filter=scenario_filter,
-            api_filter=api_filter,
-            seq_reward=args.seq_reward,
-            anneal_steps=(args.anneal_steps if args.anneal_steps is not None
-                          else args.timesteps),
-            no_spec_mutations=args.no_spec_mutations,
-            no_stateful_chains=args.no_stateful_chains,
-        )
+        # Corpus layout mirrors the old DICOM env: <output_dir>/{crashes,hangs}/.
+        env_kwargs['crash_dir'] = args.output_dir
+        env_kwargs['hang_dir'] = args.output_dir
+    env = GenericFuzzEnv(**env_kwargs)
 
     if args.amf_restart_cmd and hasattr(env, 'set_restart_cmd'):
         env.set_restart_cmd(args.amf_restart_cmd)
@@ -788,8 +797,33 @@ Examples:
         model = create_agent(env, algorithm=args.algorithm, **agent_kwargs)
     start_time = time.monotonic()
 
+    stats_writer = None
+    dashboard_inline = False
+    if args.dashboard or args.stats_file:
+        stats_path = (args.stats_file
+                      or f"fuzzer/data/dashboard/{args.protocol}-{target_port}.json")
+        # Render in-place only on a real terminal; when piped/backgrounded we just
+        # write stats.json (so an external `viewer` still works) and keep logs.
+        dashboard_inline = args.dashboard and sys.stdout.isatty()
+        from fuzzer.dashboard import StatsWriter
+        stats_writer = StatsWriter(
+            path=stats_path, mode="rl", protocol=args.protocol,
+            target=f"{args.target_host}:{target_port}", total_execs=args.timesteps)
+        if dashboard_inline:
+            # Route logs off the terminal so the live screen stays clean; they
+            # still go to rl_fuzzer_training.log. Ctrl-C stops (model is saved).
+            _root = logging.getLogger()
+            for _h in list(_root.handlers):
+                if type(_h) is logging.StreamHandler:   # not FileHandler (a subclass)
+                    _root.removeHandler(_h)
+        else:
+            print(f"Live dashboard stats → {stats_path}  "
+                  f"(view: python -m fuzzer.dashboard.viewer {stats_path})")
+
     try:
-        model = train_agent(model, total_timesteps=args.timesteps, model_path=args.model_out)
+        model = train_agent(model, total_timesteps=args.timesteps,
+                            model_path=args.model_out, stats_writer=stats_writer,
+                            render_inline=dashboard_inline)
 
         _print_training_summary(env, model, start_time, adapter,
                                  args.target_host, target_port)
