@@ -451,6 +451,21 @@ _ASAN_ERR_RE   = re.compile(r'(?:ERROR|SUMMARY): AddressSanitizer:\s*([a-z0-9_-]
 _ASAN_FRAME_RE = re.compile(r'#\d+ 0x[0-9a-fA-F]+ in (\S+) ([^\s:]+:\d+)')
 _UBSAN_RE      = re.compile(r'([^\s:]+:\d+:\d+): runtime error: (.+)')
 
+_LCOV_MAJOR = None
+def _lcov_major() -> int:
+    """Cached lcov major version. `--parallel` is lcov 2.x only; on 1.x it errors
+    out and silently yields zero coverage (the bug this guards against)."""
+    global _LCOV_MAJOR
+    if _LCOV_MAJOR is None:
+        try:
+            out = subprocess.run(['lcov', '--version'], capture_output=True,
+                                 text=True, timeout=5).stdout
+            m = re.search(r'LCOV version (\d+)', out)
+            _LCOV_MAJOR = int(m.group(1)) if m else 1
+        except Exception:
+            _LCOV_MAJOR = 1
+    return _LCOV_MAJOR
+
 # File:line extraction regexes for AFL-style source coverage tracking.
 # open5GS: "message.c:1381" or "(../lib/sbi/message.c:1381)"
 _OPEN5GS_FILE_LINE_RE = re.compile(r'([a-zA-Z0-9_-]+\.c):(\d+)')
@@ -1772,18 +1787,17 @@ class NfMonitor:
         fd, info_file = tempfile.mkstemp(suffix='.info', prefix='nf_gcov_')
         os.close(fd)
         try:
-            r = subprocess.run(
-                [
-                    'lcov', '--capture',
-                    '--directory',      self._gcov_gcda_dir,
-                    '--base-directory', self._gcov_src_dir,
-                    '--output-file',    info_file,
-                    '--gcov-tool',      'gcov',
-                    '--ignore-errors',  'source,gcov',
-                    '--parallel',       # lcov 2.x: run gcov instances concurrently
-                ],
-                capture_output=True, text=True, timeout=30,
-            )
+            _cmd = [
+                'lcov', '--capture',
+                '--directory',      self._gcov_gcda_dir,
+                '--base-directory', self._gcov_src_dir,
+                '--output-file',    info_file,
+                '--gcov-tool',      'gcov',
+                '--ignore-errors',  'source,gcov',
+            ]
+            if _lcov_major() >= 2:
+                _cmd.append('--parallel')   # lcov 2.x only; errors on 1.x
+            r = subprocess.run(_cmd, capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 return []
 
