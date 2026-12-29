@@ -158,6 +158,48 @@ def _apply_byte_mutation(buf, offset, mut):
                 buf[offset + i] = orig
 
 
+# ---------------------------------------------------------------------------
+# Fuzzing dictionaries: curated value pools (AE titles, UIDs, patient names,
+# CVE payloads) kept as editable .txt data next to the adapter and loaded at
+# runtime relative to __file__. Each maps to one or more payload targets; a
+# payload action picks random.choice from the pool (same pattern as
+# GENERIC_PAYLOADS), so the action space stays small.
+# ---------------------------------------------------------------------------
+_DICT_DIR = os.path.join(os.path.dirname(__file__), "dictionaries")
+_DICT_CACHE: Dict[str, List[bytes]] = {}
+
+# payload target name -> dictionary file stems feeding it
+TARGET_DICTS = {
+    "called_ae":        ["ae_titles", "exploit_ae_titles"],
+    "calling_ae":       ["ae_titles", "exploit_ae_titles"],
+    "abstract_syntax":  ["abstract_syntaxes", "sop_class_uids", "exploit_sop_uids"],
+    "transfer_syntax":  ["transfer_syntaxes"],
+    "patient_name":     ["patient_names", "cfind_patient_wildcards"],
+    "worklist_patient": ["patient_names", "cfind_patient_wildcards"],
+    "sop_instance_uid": ["sop_class_uids", "exploit_sop_uids"],
+    "study_uid":        ["study_instance_uids"],
+}
+
+
+def _load_dict(name: str) -> List[bytes]:
+    """Load dictionaries/<name>.txt as a list of byte values (one per line,
+    skipping blanks and '#' comments). Cached; missing file -> []."""
+    if name in _DICT_CACHE:
+        return _DICT_CACHE[name]
+    vals: List[bytes] = []
+    try:
+        with open(os.path.join(_DICT_DIR, f"{name}.txt"), encoding="utf-8") as f:
+            for line in f:
+                s = line.rstrip("\n")
+                if not s.strip() or s.lstrip().startswith("#"):
+                    continue
+                vals.append(s.encode("latin-1", "replace"))
+    except OSError:
+        pass
+    _DICT_CACHE[name] = vals
+    return vals
+
+
 @register_protocol("dicom")
 class DicomAdapter(ProtocolAdapter):
     """DICOM protocol adapter for RL fuzzing."""
@@ -1227,6 +1269,12 @@ class DicomAdapter(ProtocolAdapter):
                 for payload_type in GENERIC_PAYLOADS:
                     actions.append(("payload", {"target": target.name,
                                                 "payload_type": payload_type}))
+                # Curated DICOM dictionary values for this target (one action per
+                # non-empty dictionary; a value is random.choice'd at execution).
+                for dname in TARGET_DICTS.get(target.name, []):
+                    if _load_dict(dname):
+                        actions.append(("payload", {"target": target.name,
+                                                    "dict": dname}))
 
         if mode == "hybrid" and semantic_fields and state_transitions:
             invalid_states = [t for t in state_transitions if not t.is_valid]
@@ -1292,10 +1340,17 @@ class DicomAdapter(ProtocolAdapter):
             env.current_fields[action_params["field"]] = action_params["value"]
             info["mutation"] = f"{action_params['field']}={action_params['value']}"
         elif action_type == "payload":
-            payload_type = action_params["payload_type"]
             target = action_params["target"]
-            env.current_payloads[target] = random.choice(GENERIC_PAYLOADS[payload_type])
-            info["payload"] = f"{payload_type}->{target}"
+            if "dict" in action_params:
+                dname = action_params["dict"]
+                pool = _load_dict(dname)
+                if pool:
+                    env.current_payloads[target] = random.choice(pool)
+                info["payload"] = f"dict:{dname}->{target}"
+            else:
+                payload_type = action_params["payload_type"]
+                env.current_payloads[target] = random.choice(GENERIC_PAYLOADS[payload_type])
+                info["payload"] = f"{payload_type}->{target}"
         elif action_type == "combo":
             env.current_fields[action_params["field"]] = action_params["value"]
             info["mutation"] = f"{action_params['field']}={action_params['value']}"
