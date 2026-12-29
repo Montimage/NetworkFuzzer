@@ -94,6 +94,43 @@ def _probe_target(host, port, transport, timeout=2.0):
             pass
 
 
+def _probe_process(pattern):
+    """Liveness by process presence (for UDP NFs with no probeable handshake,
+    e.g. open5GS UPF on PFCP/GTP-U). Returns True (alive), False (gone), or
+    None (pgrep unavailable). Requires running on the NF's host — rule_run
+    already runs locally under sudo, so pgrep sees root-owned NF processes.
+
+    Excludes our own process group: `pgrep -f <pattern>` also matches rule_run's
+    own command line (the pattern is in its argv), which would otherwise mask a
+    real NF death as 'alive'."""
+    try:
+        r = subprocess.run(["pgrep", "-f", pattern], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True)
+    except Exception:
+        return None
+    if r.returncode not in (0, 1):   # 1 = no match; anything else = pgrep error
+        return None
+    try:
+        mypgid = os.getpgrp()
+    except Exception:
+        mypgid = -1
+    excl = {os.getpid(), os.getppid()}
+    for tok in r.stdout.split():
+        try:
+            pid = int(tok)
+        except ValueError:
+            continue
+        if pid in excl:
+            continue
+        try:
+            if os.getpgid(pid) == mypgid:   # same group = us / our wrappers
+                continue
+        except OSError:
+            continue
+        return True                          # a real other process matches
+    return False
+
+
 def _read_engine(path):
     """Read the current pass's counts from the engine's native stats file
     (replay.c NF_STATS_FILE hook): (forwarded, received, pps, alerts)."""
@@ -148,6 +185,10 @@ def main():
                     help="Target liveness probe connect timeout (seconds)")
     ap.add_argument("--probe-confirm", type=int, default=2,
                     help="Consecutive down-probes required to count a crash")
+    ap.add_argument("--health-pgrep", default=None,
+                    help="Detect target death by process presence (pgrep -f PATTERN) "
+                         "instead of a port probe. Needed for UDP NFs (PFCP/GTP-U); "
+                         "e.g. open5gs-upfd. Auto-defaults to open5gs-upfd for UDP.")
     ap.set_defaults(dashboard=True, health_probe=True)
     a = ap.parse_args()
 
@@ -202,15 +243,35 @@ def main():
     base_fwd = base_alerts = passes = 0
 
     # Target liveness probe (crash detection). The bare C engine can't tell if
-    # the target died; we probe its port each tick and count an up→down
-    # transition as a crash. UDP/SCTP-without-kernel-support report inconclusive,
-    # so health stays unknown rather than false-positive.
+    # the target died; we probe each tick and count an up→down transition as a
+    # crash. TCP/SCTP (SBI/NGAP/DICOM) use a connect probe; UDP NFs (PFCP/GTP-U)
+    # have no handshake, so fall back to process-liveness (pgrep), defaulting to
+    # open5GS's UPF. Inconclusive probes never flip state (no false positives).
     transport = _transport_for(a.protocol, a.transport)
-    probe_on = a.health_probe and _probe_target(host, port, transport,
-                                                timeout=a.probe_timeout) is not None
-    if a.health_probe and not probe_on:
+    pgrep_pat = a.health_pgrep
+    if (not pgrep_pat and transport == "UDP"
+            and a.protocol in ("pfcp", "gtpu")):
+        pgrep_pat = "open5gs-upfd"   # local open5GS default; override for free5GC
+    probe_mode = None
+    if a.health_probe:
+        if pgrep_pat and _probe_process(pgrep_pat) is not None:
+            probe_mode = "process"
+        elif _probe_target(host, port, transport, timeout=a.probe_timeout) is not None:
+            probe_mode = "port"
+    if a.health_probe and probe_mode is None:
         print(f"note: liveness probe unavailable for {transport} target "
-              f"{a.target} — crash detection via probe disabled.")
+              f"{a.target} — crash detection disabled. For UDP NFs pass "
+              f"--health-pgrep <process> (e.g. open5gs-upfd).")
+    elif probe_mode == "process":
+        print(f"crash detection: process-liveness (pgrep -f '{pgrep_pat}')")
+
+    def _probe():
+        if probe_mode == "process":
+            return _probe_process(pgrep_pat)
+        if probe_mode == "port":
+            return _probe_target(host, port, transport, timeout=a.probe_timeout)
+        return None
+
     probe_crashes = 0
     consec_down = 0
     health_up = True
@@ -246,8 +307,8 @@ def main():
                 w.mark_crash(); prev_bugs = bugs
 
             # Liveness probe → crash on confirmed up→down transition.
-            if probe_on:
-                res = _probe_target(host, port, transport, timeout=a.probe_timeout)
+            if probe_mode:
+                res = _probe()
                 if res is True:
                     health_up = True
                     consec_down = 0
@@ -264,7 +325,7 @@ def main():
             patch = {"findings": {"crashes": {"total": crashes, "unique": crashes}},
                      "rule_based": {"packets_forwarded": fwd, "pps": round(cur_pps, 1),
                                     "alerts": alerts, "passes": passes}}
-            if probe_on:
+            if probe_mode:
                 patch["health"] = {"healthy": health_up}
             if cov is not None:
                 patch["coverage"] = {"percent": cov}
