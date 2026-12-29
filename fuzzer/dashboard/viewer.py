@@ -90,6 +90,11 @@ def _render(d, path):
     out.append(_row("hangs", f"{hg.get('total', 0)} ({hg.get('unique', 0)} unique)"))
     out.append(_row("corpus", f"{f.get('corpus_saved', 0)} saved, "
                               f"{f.get('corpus_skipped_dups', 0)} dup-skipped"))
+    san = f.get("sanitizer")
+    if san:
+        total = sum(san.values())
+        brk = ", ".join(f"{k}:{v}" for k, v in sorted(san.items(), key=lambda kv: -kv[1]))
+        out.append(_row("sanitizer (ASAN)", f"{total}  [{brk}]", RED))
 
     h = d.get("health", {})
     if h.get("healthy") is not None or h.get("restarts"):

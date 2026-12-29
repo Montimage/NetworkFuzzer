@@ -185,11 +185,53 @@ def rl_snapshot(model_obj, crashes: int, hangs: int, unique_crashes: int,
         patch["rl"] = rl
         if known_down is not None:
             patch["health"] = {"healthy": not bool(known_down)}
+        san = _sanitizer_breakdown(model_obj)
+        if san:
+            patch["findings"]["sanitizer"] = san
     # Mean episode reward from SB3's rolling buffer, if available.
     rew = _mean_ep_reward(model_obj)
     if rew is not None:
         patch.setdefault("rl", {})["reward_mean"] = round(rew, 2)
     return patch
+
+
+_SANITIZER_CLASSES = (
+    "heap-buffer-overflow", "stack-buffer-overflow", "global-buffer-overflow",
+    "heap-use-after-free", "use-after-free", "use-after-poison", "double-free",
+    "alloc-dealloc-mismatch", "dynamic-stack-buffer-overflow", "stack-overflow",
+    "container-overflow", "negative-size-param", "attempting-free",
+)
+
+
+def _classify_sanitizer(sig: str):
+    """Map a crash signature to a sanitizer class, or None for non-ASAN crashes.
+    Signatures come from NfMonitor._sanitizer_signature (ASAN build)."""
+    if not sig:
+        return None
+    s = sig.lower()
+    for cls in _SANITIZER_CLASSES:
+        if s.startswith(cls):
+            return cls
+    if s.startswith("ubsan"):
+        return "ubsan"
+    if "addresssanitizer" in s:
+        return "asan-other"
+    if s.startswith("segv") or "sigsegv" in s:
+        return "segv"
+    return None
+
+
+def _sanitizer_breakdown(model_obj):
+    """Aggregate the env's crash signatures by sanitizer class (ASAN build)."""
+    totals = _getattr_env(model_obj, "_crash_sig_totals")
+    if not isinstance(totals, dict) or not totals:
+        return None
+    out = {}
+    for sig, cnt in totals.items():
+        cls = _classify_sanitizer(sig)
+        if cls:
+            out[cls] = out.get(cls, 0) + _safe_int(cnt)
+    return out or None
 
 
 def _unwrap_env(model_obj):

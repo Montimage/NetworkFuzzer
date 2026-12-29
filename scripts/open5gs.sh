@@ -45,6 +45,11 @@ VERSION="${2:-}"
 GCOV_BUILD=0
 for _arg in "$@"; do [[ "$_arg" == "--gcov" ]] && GCOV_BUILD=1; done
 
+# --no-asan flag: build/run a plain (no-sanitizer) variant in a SEPARATE dir so
+# the ASAN and plain builds coexist (fuzz with or without ASAN without rebuilding).
+NO_ASAN=0
+for _arg in "$@"; do [[ "$_arg" == "--no-asan" ]] && NO_ASAN=1; done
+
 if [[ -z "$VERSION" || "$VERSION" == "--gcov" ]]; then
     echo "  Fetching latest open5GS version from GitHub ..."
     VERSION="$(_latest_version)"
@@ -55,11 +60,16 @@ if [[ -z "$VERSION" || "$VERSION" == "--gcov" ]]; then
     echo "  Latest version: ${VERSION}"
 fi
 
-BUILD_DIR="${OPEN5GS_DIR}/build_${VERSION}"
+# Plain (no-ASAN) build lives in a suffixed dir with its own logs/pids so it can
+# coexist with the ASAN build (the default).  Pick the same suffix on start/stop.
+SAN_SUFFIX=""
+(( NO_ASAN )) && SAN_SUFFIX="-plain"
+
+BUILD_DIR="${OPEN5GS_DIR}/build_${VERSION}${SAN_SUFFIX}"
 BIN_DIR="${BUILD_DIR}/src"
 CFG_DIR="${BUILD_DIR}/configs/open5gs"
-LOG_DIR="/tmp/open5gs-${VERSION}-logs"
-PID_DIR="/tmp/open5gs-${VERSION}-pids"
+LOG_DIR="/tmp/open5gs-${VERSION}${SAN_SUFFIX}-logs"
+PID_DIR="/tmp/open5gs-${VERSION}${SAN_SUFFIX}-pids"
 
 # gcov artefacts
 GCOV_SO="${BUILD_DIR}/gcov_ctrl.so"
@@ -335,6 +345,10 @@ cmd_setup() {
             # ASAN conflicts with gcov (allocator init order); UBSan is compatible.
             # UBSan with halt_on_error=1 aborts on UB → pgrep detects the crash.
             _MESON_EXTRA=(-Db_coverage=true -Db_sanitize=undefined -Db_lundef=false)
+        elif (( NO_ASAN )); then
+            # Plain build: no sanitizer (faster, fewer findings — crashes only via
+            # process death). Lives in build_${VERSION}-plain.
+            _MESON_EXTRA=(-Db_sanitize=none)
         else
             _MESON_EXTRA=(-Db_sanitize=address,undefined -Db_lundef=false)
         fi
@@ -443,11 +457,22 @@ cmd_start() {
         echo "  UBSan     : halt_on_error=1 (log: ${LOG_DIR}/ubsan.*)"
         echo "  Core dumps: enabled ($(cat /proc/sys/kernel/core_pattern))"
     else
-        # ASAN: log crashes to file, don't halt so all NFs keep running
-        # detect_odr_violation=0: suppress freeDiameter false positive (multiple .fdx plugins
-        # each define fd_ext_depends; ASAN flags it as ODR violation but it is harmless).
-        export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=0:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
-        export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=0:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+        # ASAN run mode. ASAN_ABORT=1 (default, for fuzzing): a sanitizer error is
+        # FATAL (SIGABRT) → the NF dies → the fuzzer's process-death detection counts
+        # it as a crash, saves a reproducer, and restarts (option A). The ASAN report
+        # lands in ${LOG_DIR}/asan.<pid>; the monitor reads it for the crash signature.
+        # ASAN_ABORT=0: log-and-continue (keep all NFs alive; errors not fatal).
+        # detect_odr_violation=0: suppress freeDiameter false positive (multiple .fdx
+        # plugins each define fd_ext_depends; harmless).
+        _ASAN_ABORT="${ASAN_ABORT:-1}"
+        if [[ "$_ASAN_ABORT" == "1" ]]; then
+            export ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=1:halt_on_error=1:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
+            export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:abort_on_error=1:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+            echo "  ASAN      : abort_on_error=1 (sanitizer errors are fatal → counted as crashes)"
+        else
+            export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=0:abort_on_error=0:detect_leaks=0:detect_odr_violation=0:log_path=${LOG_DIR}/asan}"
+            export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=0:print_stacktrace=1:log_path=${LOG_DIR}/ubsan}"
+        fi
     fi
 
     for nf in "${NFS[@]}"; do

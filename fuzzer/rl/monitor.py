@@ -444,6 +444,13 @@ _DEPTH_PATTERNS: Dict[str, Dict[str, List[Tuple[float, str]]]] = {
 
 _ANSI_ESC = re.compile(r'\x1b\[[0-9;]*m')
 
+# Sanitizer (ASAN/UBSan) report parsing — reports go to <log_dir>/asan.<pid> /
+# ubsan.<pid> (open5gs.sh ASAN_OPTIONS/UBSAN_OPTIONS log_path), separate from the
+# NF's own log. Used to turn an ASAN-induced process death into a rich signature.
+_ASAN_ERR_RE   = re.compile(r'(?:ERROR|SUMMARY): AddressSanitizer:\s*([a-z0-9_-]+)')
+_ASAN_FRAME_RE = re.compile(r'#\d+ 0x[0-9a-fA-F]+ in (\S+) ([^\s:]+:\d+)')
+_UBSAN_RE      = re.compile(r'([^\s:]+:\d+:\d+): runtime error: (.+)')
+
 # File:line extraction regexes for AFL-style source coverage tracking.
 # open5GS: "message.c:1381" or "(../lib/sbi/message.c:1381)"
 _OPEN5GS_FILE_LINE_RE = re.compile(r'([a-zA-Z0-9_-]+\.c):(\d+)')
@@ -1369,7 +1376,48 @@ class NfMonitor:
         self._k8s_crash_log_cache = previous_lines + current_lines
         return self._k8s_crash_log_cache
 
+    def _sanitizer_signature(self, fresh_sec: float = 180.0) -> Optional[str]:
+        """Return a signature from a recent ASAN/UBSan report, if any.
+
+        With an ASAN build run fatal (abort_on_error=1), a memory bug kills the NF;
+        the report is written to <log_dir>/asan.<pid> (not the NF log). We read the
+        newest such file (if written within fresh_sec) and build a signature like
+        'heap-buffer-overflow in <func> (file:line)'. Returns None on a plain build
+        (no sanitizer files) so callers fall back to the NF-log fatal scan.
+        """
+        import glob as _glob
+        try:
+            log_dir = os.path.dirname(self._log_path)
+        except Exception:
+            return None
+        if not log_dir:
+            return None
+        cands = _glob.glob(os.path.join(log_dir, 'asan.*')) + \
+                _glob.glob(os.path.join(log_dir, 'ubsan.*'))
+        if not cands:
+            return None
+        try:
+            newest = max(cands, key=os.path.getmtime)
+            if time.time() - os.path.getmtime(newest) > fresh_sec:
+                return None   # stale report from an earlier crash
+            with open(newest, errors='ignore') as f:
+                text = f.read(20000)
+        except Exception:
+            return None
+        m = _ASAN_ERR_RE.search(text)
+        if m:
+            fr = _ASAN_FRAME_RE.search(text)
+            return (f'{m.group(1)} in {fr.group(1)} ({fr.group(2)})'
+                    if fr else f'AddressSanitizer: {m.group(1)}')
+        u = _UBSAN_RE.search(text)
+        if u:
+            return f'UBSan: {u.group(2).strip()[:80]} ({u.group(1)})'
+        return None
+
     def get_crash_signature(self, n: int = 150) -> str:
+        san = self._sanitizer_signature()   # ASAN/UBSan report → rich signature
+        if san:
+            return san
         lines = (self._k8s_crash_lines()
                  if self._core == self.FREE5GC and self._runtime == 'k8s'
                  else self._tail_log(n))
