@@ -60,10 +60,13 @@ if [[ -z "$VERSION" || "$VERSION" == "--gcov" ]]; then
     echo "  Latest version: ${VERSION}"
 fi
 
-# Plain (no-ASAN) build lives in a suffixed dir with its own logs/pids so it can
-# coexist with the ASAN build (the default).  Pick the same suffix on start/stop.
+# Each build variant lives in its own suffixed dir (with its own logs/pids) so
+# ASAN (default), plain (--no-asan) and gcov (--gcov) coexist. Pass the same flag
+# on start/stop/restart to target the matching variant.
 SAN_SUFFIX=""
-(( NO_ASAN )) && SAN_SUFFIX="-plain"
+if   (( GCOV_BUILD )); then SAN_SUFFIX="-gcov"
+elif (( NO_ASAN ));    then SAN_SUFFIX="-plain"
+fi
 
 BUILD_DIR="${OPEN5GS_DIR}/build_${VERSION}${SAN_SUFFIX}"
 BIN_DIR="${BUILD_DIR}/src"
@@ -352,18 +355,19 @@ cmd_setup() {
         else
             _MESON_EXTRA=(-Db_sanitize=address,undefined -Db_lundef=false)
         fi
+        _BUILD_NAME="build_${VERSION}${SAN_SUFFIX}"   # suffixed so variants coexist
         if [[ -f "${BUILD_DIR}/build.ninja" ]]; then
-            meson setup "build_${VERSION}" \
+            meson setup "${_BUILD_NAME}" \
                 --buildtype=debug \
                 "${_MESON_EXTRA[@]}" \
-                --prefix="$(pwd)/install" \
+                --prefix="$(pwd)/install${SAN_SUFFIX}" \
                 --reconfigure
         else
-            mkdir -p "build_${VERSION}"
-            meson setup "build_${VERSION}" \
+            mkdir -p "${_BUILD_NAME}"
+            meson setup "${_BUILD_NAME}" \
                 --buildtype=debug \
                 "${_MESON_EXTRA[@]}" \
-                --prefix="$(pwd)/install"
+                --prefix="$(pwd)/install${SAN_SUFFIX}"
         fi
     )
 
@@ -385,7 +389,7 @@ cmd_setup() {
     if [[ -n "${SUDO_USER:-}" ]]; then
         echo "  Fixing build directory ownership → ${SUDO_USER} ..."
         chown -R "${SUDO_USER}:${SUDO_USER}" "${BUILD_DIR}"
-        chown -R "${SUDO_USER}:${SUDO_USER}" "${OPEN5GS_DIR}/install" 2>/dev/null || true
+        chown -R "${SUDO_USER}:${SUDO_USER}" "${OPEN5GS_DIR}/install${SAN_SUFFIX}" 2>/dev/null || true
     fi
 
     echo ""

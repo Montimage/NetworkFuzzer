@@ -192,7 +192,19 @@ def rl_snapshot(model_obj, crashes: int, hangs: int, unique_crashes: int,
     rew = _mean_ep_reward(model_obj)
     if rew is not None:
         patch.setdefault("rl", {})["reward_mean"] = round(rew, 2)
+    # gcov coverage (gcov build only; None otherwise → coverage line stays hidden).
+    cov = _coverage(model_obj)
+    if cov:
+        patch["coverage"] = cov
     return patch
+
+
+def _coverage(model_obj):
+    try:
+        cov = model_obj.get_env().env_method("coverage_snapshot")[0]
+    except Exception:
+        return None
+    return cov if isinstance(cov, dict) else None
 
 
 _SANITIZER_CLASSES = (

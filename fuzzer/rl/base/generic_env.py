@@ -2116,6 +2116,23 @@ class GenericFuzzEnv(gym.Env):
             reverse=True
         )[:top_n]
 
+    def coverage_snapshot(self) -> Optional[Dict[str, Any]]:
+        """gcov coverage for the dashboard, or None on a non-gcov run.
+
+        Returns {'lines': <campaign-cumulative covered (file,line) count>}. Only
+        populated when the adapter's monitor has a gcov build wired (gcov_gcda_dir)
+        — currently the SBI path. The covered-line count grows over the campaign
+        (AFL-edge-style); a true percent needs a source line total the monitor
+        does not track, so it is left to the viewer to show the count.
+        """
+        mon = getattr(self.adapter, '_monitor', None)
+        if mon is None or not getattr(mon, '_gcov_gcda_dir', None):
+            return None
+        try:
+            return {"lines": int(mon.gcov_coverage_count)}
+        except Exception:
+            return None
+
     def close(self):
         if self._sock is not None:
             self._close_sock(self._sock)
