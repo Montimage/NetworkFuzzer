@@ -246,6 +246,18 @@ class GenericFuzzEnv(gym.Env):
         # lines linger in the tail window is counted/saved once, not farmed.
         self._seen_panic_sigs: Set[str] = set()
 
+        # Number of crash/hang corpus files actually written (for the dashboard).
+        self._corpus_saved: int = 0
+
+        # Rolling log of every PDU sent since the target last (re)started, as
+        # (msg_type, hex).  Saved with a crash so a state-dependent bug can be
+        # reproduced by replaying the whole sequence against a fresh target
+        # (the UPF's session/FAR table is rebuilt by replaying the establishes).
+        # Cleared on restart (state resets).  Bounded to cap memory/file size.
+        from collections import deque as _deque
+        self._session_log: "Any" = _deque(
+            maxlen=int(os.environ.get("CRASH_HISTORY_MAX", "1000")))
+
         # Optional adapter-owned runtime state.  GTP-U/PFCP use this hook to
         # create their PFCP association/session and obtain a live TEID before the
         # action space and default semantic fields are built.  Guarded by hasattr
@@ -1042,6 +1054,9 @@ class GenericFuzzEnv(gym.Env):
 
                 try:
                     self._sock_send(sock, message, conn_params)
+                    # Record for state-dependent crash reproduction (see __init__).
+                    if message:
+                        self._session_log.append((msg_type, message.hex()))
 
                     # Optional request-aware receive hook (PFCP/N4): discard
                     # unsolicited/late datagrams until the reply matches this
@@ -1478,13 +1493,22 @@ class GenericFuzzEnv(gym.Env):
                     "decoded": self._decode_messages(ctx_msgs),
                 }
 
+            # Full PDU history since the target last started.  Replaying this
+            # whole sequence against a fresh target rebuilds the server state
+            # (sessions/FARs) so state-dependent crashes reproduce, not just the
+            # self-contained ones captured by crash_trigger alone.
+            if self._session_log:
+                record["session_history"] = [[t, h] for (t, h) in self._session_log]
+
             with open(path, "w") as f:
                 json.dump(record, f, indent=2)
+            self._corpus_saved += 1
             logger.warning(
-                "CRASH CORPUS saved: %s  (sig=%r  trigger=%s  detection=%s)",
+                "CRASH CORPUS saved: %s  (sig=%r  trigger=%s  detection=%s  history=%d)",
                 path, sig,
                 [m for m, _ in trig_msgs],
                 info.get("response"),
+                len(self._session_log),
             )
         except Exception as e:
             logger.error("Failed to save crash corpus: %s", e)
@@ -1561,8 +1585,11 @@ class GenericFuzzEnv(gym.Env):
                     "messages": det_msgs,
                     "decoded": self._decode_messages(det_msgs),
                 }
+            if self._session_log:
+                record["session_history"] = [[t, h] for (t, h) in self._session_log]
             with open(path, "w") as f:
                 json.dump(record, f, indent=2)
+            self._corpus_saved += 1
             logger.warning(
                 "HANG CORPUS saved: %s  (sig=%r  trigger=%s)",
                 path, sig[:80], [m for m, _ in trig_msgs],
@@ -1857,6 +1884,9 @@ class GenericFuzzEnv(gym.Env):
     def _restart_server(self):
         """Run the restart command and wait up to 45s for the stack to become healthy."""
         import subprocess
+        # Server state resets on restart — start a fresh session-history log so a
+        # future crash's saved history only contains PDUs the new instance saw.
+        self._session_log.clear()
         logger.warning("Executing restart command: %s", self._restart_cmd)
         try:
             # The restart script manages its own log files — discard its stdout/stderr

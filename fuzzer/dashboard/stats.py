@@ -163,7 +163,11 @@ def rl_snapshot(model_obj, crashes: int, hangs: int, unique_crashes: int,
     if env is not None:
         counters = _getattr_env(model_obj, "counters") or {}
         rt = counters.get("response_types") if isinstance(counters, dict) else None
-        patch["findings"]["corpus_saved"] = _safe_int(_getattr_env(model_obj, "_corpus_idx"))
+        # DicomFuzzEnv exposes _corpus_idx; GenericFuzzEnv (5G) exposes _corpus_saved.
+        _saved = _getattr_env(model_obj, "_corpus_idx")
+        if _saved is None:
+            _saved = _getattr_env(model_obj, "_corpus_saved")
+        patch["findings"]["corpus_saved"] = _safe_int(_saved)
         patch["findings"]["corpus_skipped_dups"] = _safe_int(
             _getattr_env(model_obj, "_skipped_duplicates"))
         known_down = _getattr_env(model_obj, "_server_known_down")

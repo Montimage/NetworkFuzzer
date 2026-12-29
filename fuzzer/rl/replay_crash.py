@@ -502,7 +502,7 @@ def _restart_nf(restart_cmd: str, nf_key: str, wait: float = 4.0) -> bool:
 def replay_file(path: str, host: str | None, port: int | None, repeat: int,
                 connect_timeout: float, recv_timeout: float,
                 verbose: bool, flood: int = 0, restart_cmd: str = "",
-                settle_time: float = 0.5) -> int:
+                settle_time: float = 0.5, use_history: bool = True) -> int:
     """Replay one crash corpus file. Returns number of confirmed crashes.
 
     flood > 0: keep sending the saved messages in a loop up to `flood` total
@@ -535,6 +535,13 @@ def replay_file(path: str, host: str | None, port: int | None, repeat: int,
     effective_port = port or file_port or default_port
 
     raw_messages, fields = _extract_messages_fields(record)
+    # State-dependent crashes need the whole since-restart PDU history replayed to
+    # rebuild server state; `session_history` (when present) supersedes the lone
+    # trigger. Disable with --no-history to replay only the trigger action.
+    history = record.get("session_history") or []
+    used_history = bool(use_history and history)
+    if used_history:
+        raw_messages = history
     messages = [(mt, bytes.fromhex(hx)) for mt, hx in raw_messages]
 
     # Detection mode from crash file (old: 'response', new: 'detection')
@@ -546,7 +553,14 @@ def replay_file(path: str, host: str | None, port: int | None, repeat: int,
     print(f"Target:    {effective_host}:{effective_port}  (recorded: {target_str})")
     print(f"Detection: {detection}")
     print(f"Fields:    {fields}")
-    print(f"Messages:  {[m[0] for m in raw_messages]}")
+    if used_history:
+        _types = [m[0] for m in raw_messages]
+        _tail = _types[-6:]
+        print(f"Messages:  {len(_types)} PDUs from session_history "
+              f"(rebuilds server state); tail={_tail}")
+    else:
+        print(f"Messages:  {[m[0] for m in raw_messages]}"
+              + ("" if history else "  (no session_history in corpus)"))
     if flood:
         print(f"Mode:      FLOOD (up to {flood} total message sends)")
     print(f"{'=' * 60}")
@@ -699,6 +713,10 @@ def main():
                         help="NF key for free5GC/K8s health checks (e.g. upf)")
     parser.add_argument("--verbose", action="store_true",
                         help="Print raw hex bytes for each message")
+    parser.add_argument("--no-history", dest="use_history", action="store_false",
+                        help="Replay only the trigger action, not the saved "
+                             "session_history (state-dependent crashes may not reproduce).")
+    parser.set_defaults(use_history=True)
     args = parser.parse_args()
 
     configure_runtime(
@@ -732,7 +750,7 @@ def main():
             path, args.host, args.port, args.repeat,
             args.connect_timeout, args.recv_timeout, args.verbose,
             flood=args.flood, restart_cmd=args.restart_cmd,
-            settle_time=args.settle_time,
+            settle_time=args.settle_time, use_history=args.use_history,
         )
 
     print(f"\n{'=' * 60}")
