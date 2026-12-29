@@ -49,6 +49,51 @@ def _latest_cov(cov_csv):
     return None
 
 
+def _transport_for(protocol, override):
+    return {"dicom": "TCP", "sbi": "TCP", "ngap": "SCTP",
+            "pfcp": "UDP", "gtpu": "UDP"}.get(protocol, override)
+
+
+def _probe_target(host, port, transport, timeout=2.0):
+    """Liveness probe of the target port.
+
+    Returns True (accepted → up), False (refused → down/crashed), or None
+    (inconclusive: connect timeout under load, or UDP/SCTP not probeable here).
+    Only the up→down transition is treated as a crash by the caller, so an
+    inconclusive result never produces a false positive.
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    import socket as _s
+    t = (transport or "TCP").upper()
+    if t == "UDP":
+        return None  # no handshake — port liveness can't be probed reliably
+    proto = 0
+    if t == "SCTP":
+        proto = getattr(_s, "IPPROTO_SCTP", None)
+        if proto is None:
+            return None  # kernel/python without SCTP sockets
+    try:
+        sock = _s.socket(_s.AF_INET, _s.SOCK_STREAM, proto)
+    except OSError:
+        return None
+    try:
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        return True
+    except ConnectionRefusedError:
+        return False       # port closed → process down
+    except OSError:
+        return None        # timeout/unreachable → inconclusive (don't flip)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 def _read_engine(path):
     """Read the current pass's counts from the engine's native stats file
     (replay.c NF_STATS_FILE hook): (forwarded, received, pps, alerts)."""
@@ -62,8 +107,7 @@ def _read_engine(path):
 
 
 def _build_cmd(a, host, port):
-    transport = {"dicom": "TCP", "sbi": "TCP", "ngap": "SCTP",
-                 "pfcp": "UDP", "gtpu": "UDP"}.get(a.protocol, a.transport)
+    transport = _transport_for(a.protocol, a.transport)
     # Replay needs root to inject packets. If we're already root (recommended:
     # run the whole wrapper under sudo) spawn it directly so we can kill our own
     # process group on exit; otherwise fall back to an inner sudo.
@@ -98,7 +142,13 @@ def main():
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--once", action="store_true", help="Single pass (don't loop)")
     ap.add_argument("--no-dashboard", dest="dashboard", action="store_false")
-    ap.set_defaults(dashboard=True)
+    ap.add_argument("--no-health-probe", dest="health_probe", action="store_false",
+                    help="Disable the TCP/SCTP target liveness probe (crash detection)")
+    ap.add_argument("--probe-timeout", type=float, default=2.0,
+                    help="Target liveness probe connect timeout (seconds)")
+    ap.add_argument("--probe-confirm", type=int, default=2,
+                    help="Consecutive down-probes required to count a crash")
+    ap.set_defaults(dashboard=True, health_probe=True)
     a = ap.parse_args()
 
     host, _, port = a.target.partition(":")
@@ -151,6 +201,20 @@ def main():
     child_env = {**os.environ, "NF_STATS_FILE": engine_json}
     base_fwd = base_alerts = passes = 0
 
+    # Target liveness probe (crash detection). The bare C engine can't tell if
+    # the target died; we probe its port each tick and count an up→down
+    # transition as a crash. UDP/SCTP-without-kernel-support report inconclusive,
+    # so health stays unknown rather than false-positive.
+    transport = _transport_for(a.protocol, a.transport)
+    probe_on = a.health_probe and _probe_target(host, port, transport,
+                                                timeout=a.probe_timeout) is not None
+    if a.health_probe and not probe_on:
+        print(f"note: liveness probe unavailable for {transport} target "
+              f"{a.target} — crash detection via probe disabled.")
+    probe_crashes = 0
+    consec_down = 0
+    health_up = True
+
     def _spawn():
         lf = open(log_path, "ab")
         # Detached session so our Ctrl-C doesn't go straight to sudo/replay via the
@@ -180,10 +244,28 @@ def main():
             cov = _latest_cov(cov_csv)            # coverage: compare-harness only
             if bugs > prev_bugs:
                 w.mark_crash(); prev_bugs = bugs
+
+            # Liveness probe → crash on confirmed up→down transition.
+            if probe_on:
+                res = _probe_target(host, port, transport, timeout=a.probe_timeout)
+                if res is True:
+                    health_up = True
+                    consec_down = 0
+                elif res is False:
+                    consec_down += 1
+                    if health_up and consec_down >= a.probe_confirm:
+                        probe_crashes += 1
+                        health_up = False
+                        w.mark_crash()
+                # res is None → inconclusive: leave state unchanged
+
+            crashes = bugs + probe_crashes
             w.set_execs(fwd)
-            patch = {"findings": {"crashes": {"total": bugs, "unique": bugs}},
+            patch = {"findings": {"crashes": {"total": crashes, "unique": crashes}},
                      "rule_based": {"packets_forwarded": fwd, "pps": round(cur_pps, 1),
                                     "alerts": alerts, "passes": passes}}
+            if probe_on:
+                patch["health"] = {"healthy": health_up}
             if cov is not None:
                 patch["coverage"] = {"percent": cov}
             w.merge(patch)
