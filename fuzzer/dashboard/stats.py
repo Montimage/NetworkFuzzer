@@ -171,10 +171,14 @@ def rl_snapshot(model_obj, crashes: int, hangs: int, unique_crashes: int,
         patch["findings"]["corpus_skipped_dups"] = _safe_int(
             _getattr_env(model_obj, "_skipped_duplicates"))
         known_down = _getattr_env(model_obj, "_server_known_down")
+        # Unified novelty via env.metrics_snapshot() — 5G reports state/trajectory
+        # tokens; DICOM (and other engines) report their own signal via the
+        # adapter.novelty_snapshot() hook. Falls back to 0 if unavailable.
+        _nov = _env_method(model_obj, "metrics_snapshot") or {}
         rl: Dict[str, Any] = {
             "exploit_fraction": _safe_float(_getattr_env(model_obj, "_exploit_fraction")),
-            "novel_states": _safe_len(_getattr_env(model_obj, "_seen_state_tokens")),
-            "novel_trajectories": _safe_len(_getattr_env(model_obj, "_seen_trajectories")),
+            "novel_states": _safe_int(_nov.get("novel_states")),
+            "novel_trajectories": _safe_int(_nov.get("novel_trajectories")),
         }
         if isinstance(rt, dict) and rt:
             # Top 8 response types by count — enough for a live histogram.
@@ -256,6 +260,13 @@ def _unwrap_env(model_obj):
 def _getattr_env(model_obj, name):
     try:
         return model_obj.get_env().get_attr(name)[0]
+    except Exception:
+        return None
+
+
+def _env_method(model_obj, name, *args):
+    try:
+        return model_obj.get_env().env_method(name, *args)[0]
     except Exception:
         return None
 

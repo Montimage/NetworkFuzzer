@@ -441,6 +441,7 @@ Examples:
             adapter_kwargs = {
                 "called_ae": args.called_ae,
                 "calling_ae": args.calling_ae,
+                "seed_dir": args.seed_dir,
             }
         elif args.protocol.lower() in ("ngap", "ngap_nas"):
             # Go coverage-guided reward for the AMF (free5GC): --go-cover-dir, else
@@ -708,42 +709,35 @@ Examples:
             label += (" " if label else "") + f"scenarios={scenario_filter}"
         print(f"Action filter: {label}")
 
-    # DICOM uses its own self-contained env (dicom_env.DicomFuzzEnv) with the
-    # DICOM-tuned execution loop (flood mode, per-PDU adaptive timeouts, payload
-    # routing, seed corpus). All other protocols (NGAP/PFCP/GTP-U/SBI/NAS/ella)
-    # use the 5G/generic engine (generic_env.GenericFuzzEnv) with its stateful
-    # chains, spec mutations, deferred-state hooks and process-death crash
-    # promotion. Kept as separate classes so the two engines never conflict.
+    # Single engine for all protocols: GenericFuzzEnv owns the RL/gym loop,
+    # novelty, corpus infra, restart and dashboard; protocol specifics live in
+    # the adapter. DICOM's bespoke transport (single-association multi-PDU,
+    # per-PDU timeouts, A-ABORT, payload routing, seed corpus, .bin/.resp.bin
+    # corpus) is provided by DicomAdapter's build_actions/execute_sequence/
+    # seed_fields/novelty_snapshot hooks — see protocols/dicom/adapter.py.
+    env_kwargs = dict(
+        adapter=adapter,
+        target_host=args.target_host,
+        target_port=target_port,
+        max_steps=args.max_steps,
+        mode=args.mode,
+        recv_timeout=args.recv_timeout,
+        connect_timeout=args.connect_timeout,
+        inter_step_delay=args.inter_step_delay,
+        persistent_conn=args.persistent_conn,
+        scenario_filter=scenario_filter,
+        api_filter=api_filter,
+        seq_reward=args.seq_reward,
+        anneal_steps=(args.anneal_steps if args.anneal_steps is not None
+                      else args.timesteps),
+        no_spec_mutations=args.no_spec_mutations,
+        no_stateful_chains=args.no_stateful_chains,
+    )
     if args.protocol == 'dicom':
-        from fuzzer.rl.base.dicom_env import DicomFuzzEnv
-        env = DicomFuzzEnv(
-            adapter=adapter,
-            target_host=args.target_host,
-            target_port=target_port,
-            max_steps=args.max_steps,
-            mode=args.mode,
-            corpus_dir=args.output_dir,
-            seed_dir=args.seed_dir,
-        )
-    else:
-        env = GenericFuzzEnv(
-            adapter=adapter,
-            target_host=args.target_host,
-            target_port=target_port,
-            max_steps=args.max_steps,
-            mode=args.mode,
-            recv_timeout=args.recv_timeout,
-            connect_timeout=args.connect_timeout,
-            inter_step_delay=args.inter_step_delay,
-            persistent_conn=args.persistent_conn,
-            scenario_filter=scenario_filter,
-            api_filter=api_filter,
-            seq_reward=args.seq_reward,
-            anneal_steps=(args.anneal_steps if args.anneal_steps is not None
-                          else args.timesteps),
-            no_spec_mutations=args.no_spec_mutations,
-            no_stateful_chains=args.no_stateful_chains,
-        )
+        # Corpus layout mirrors the old DICOM env: <output_dir>/{crashes,hangs}/.
+        env_kwargs['crash_dir'] = args.output_dir
+        env_kwargs['hang_dir'] = args.output_dir
+    env = GenericFuzzEnv(**env_kwargs)
 
     if args.amf_restart_cmd and hasattr(env, 'set_restart_cmd'):
         env.set_restart_cmd(args.amf_restart_cmd)

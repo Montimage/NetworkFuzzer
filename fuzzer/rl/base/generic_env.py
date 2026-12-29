@@ -306,6 +306,10 @@ class GenericFuzzEnv(gym.Env):
     def _build_action_space(self):
         """Build action space based on mode and protocol.
 
+        Protocol-specific override: an adapter may define build_actions(env) to
+        supply its own action list (e.g. DICOM, whose action set differs from the
+        5G categories below). 5G adapters don't define it → the generic builder runs.
+
         Action categories, in order of expected exploration depth:
 
         seq_payload  NEW — invalid state sequence + payload injection.
@@ -332,6 +336,15 @@ class GenericFuzzEnv(gym.Env):
                      Expanded from top-3 to ALL invalid sequences.
         """
         self.actions: List[Tuple[str, Dict[str, Any]]] = []
+
+        _build_actions = getattr(self.adapter, 'build_actions', None)
+        if callable(_build_actions):
+            self.actions = _build_actions(self)
+            self.n_actions = len(self.actions)
+            self.action_space = spaces.Discrete(self.n_actions)
+            logger.info("Built %d actions via %s.build_actions",
+                        self.n_actions, self.adapter.protocol_name)
+            return
 
         semantic_fields   = self.adapter.get_semantic_fields()
         state_transitions = self.adapter.get_state_transitions()
@@ -619,6 +632,15 @@ class GenericFuzzEnv(gym.Env):
 
         if not self.target_host:
             return 0.0, info
+
+        # Protocol-specific transport override. Adapters whose wire protocol does
+        # not fit the generic reconnect-per-message (HTTP/2-style) loop — e.g.
+        # DICOM's single-association multi-PDU exchange with per-PDU timeouts and
+        # A-ABORT — implement execute_sequence() and own the whole send/recv path.
+        # 5G adapters don't define it, so this is a no-op for them.
+        _exec_seq = getattr(self.adapter, 'execute_sequence', None)
+        if callable(_exec_seq):
+            return _exec_seq(self, action_type, action_params)
 
         # Snapshot: take a shallow copy of field/payload state so we can restore
         # it after this action's mutations are applied and the sequence is sent.
@@ -1986,6 +2008,19 @@ class GenericFuzzEnv(gym.Env):
 
         self.reset_state()
 
+        # Optional per-episode seed replay: an adapter may initialise fields from
+        # a saved seed corpus (e.g. DICOM). Default (no hook) = no seeding.
+        _seed_fields = getattr(self.adapter, 'seed_fields', None)
+        if callable(_seed_fields):
+            try:
+                seed_vals = _seed_fields()
+                if seed_vals:
+                    for k, v in seed_vals.items():
+                        if k in self.current_fields:
+                            self.current_fields[k] = v
+            except Exception:
+                pass
+
         # Log episode coverage summary BEFORE reset_episode() clears the counters
         _monitor = getattr(self.adapter, '_monitor', None)
         _gcov_enabled = _monitor is not None and getattr(_monitor, '_gcov_gcda_dir', None)
@@ -2134,6 +2169,26 @@ class GenericFuzzEnv(gym.Env):
             key=lambda x: x[1]["reward"] / max(x[1]["count"], 1),
             reverse=True
         )[:top_n]
+
+    def metrics_snapshot(self) -> Dict[str, Any]:
+        """Novelty metrics for the dashboard, unified across protocols.
+
+        5G tracks state-token / trajectory novelty on the env; other engines
+        (e.g. DICOM) expose their own novelty signal via adapter.novelty_snapshot().
+        The adapter hook, when present, overrides the env defaults so the dashboard
+        shows a meaningful number for every protocol.
+        """
+        out: Dict[str, Any] = {
+            "novel_states": len(getattr(self, "_seen_state_tokens", None) or []),
+            "novel_trajectories": len(getattr(self, "_seen_trajectories", None) or []),
+        }
+        hook = getattr(self.adapter, "novelty_snapshot", None)
+        if callable(hook):
+            try:
+                out.update(hook() or {})
+            except Exception:
+                pass
+        return out
 
     def coverage_snapshot(self) -> Optional[Dict[str, Any]]:
         """gcov coverage for the dashboard, or None on a non-gcov run.
