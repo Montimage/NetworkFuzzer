@@ -57,7 +57,7 @@ make && make sample-rules          # builds ./networkfuzzer + compiles rules
 
 # Python RL stack (in a virtualenv)
 python3 -m venv venv && . venv/bin/activate
-pip install -r utils/requirements.txt
+pip install -r requirements.txt
 ```
 
 ### Docker

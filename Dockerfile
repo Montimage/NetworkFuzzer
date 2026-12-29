@@ -27,7 +27,7 @@ RUN git clone --depth 1 --branch main https://github.com/Montimage/mmt-dpi.git &
 RUN pip3 install --no-cache-dir torch>=2.0.0 --index-url https://download.pytorch.org/whl/cpu
 
 # Copy requirements.txt and install remaining Python dependencies
-COPY utils/requirements.txt /tmp/requirements.txt
+COPY requirements.txt /tmp/requirements.txt
 RUN pip3 install --no-cache-dir -r /tmp/requirements.txt && \
     rm /tmp/requirements.txt
 
