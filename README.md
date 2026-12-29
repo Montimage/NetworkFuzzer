@@ -142,8 +142,7 @@ python -m fuzzer.dashboard.viewer fuzzer/data/dashboard/<protocol>-<port>.json
 
 NetworkFuzzer ships a [Model Context Protocol](https://modelcontextprotocol.io)
 server so an AI agent (Claude Desktop/Code, …) can drive fuzzing in natural
-language. It runs over **stdio** — the MCP client launches it locally on demand,
-so there is nothing to host.
+language.
 
 ### Setup
 
@@ -151,10 +150,6 @@ so there is nothing to host.
 pip install -r requirements.txt            # includes the `mcp` package
 NETWORKFUZZER_PYTHON=$(pwd)/venv/bin/python3 bash scripts/setup_mcp.sh
 ```
-
-`setup_mcp.sh` verifies the server, generates its launcher + `.mcp.json`
-(auto-detected by Claude Code), and prints a Claude Desktop config snippet.
-Restart your client to load the `networkfuzzer` server.
 
 ### Tools
 
