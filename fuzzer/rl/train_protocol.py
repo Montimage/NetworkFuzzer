@@ -298,8 +298,13 @@ Examples:
     parser.add_argument("--seed-dir", type=str, default=None,
                         help="Directory with prior corpus .json files to seed field mutations")
     parser.add_argument("--stats-file", type=str, default=None,
-                        help="Write live dashboard stats to this JSON file (read by "
-                             "`python -m fuzzer.dashboard.viewer <file>`).")
+                        help="Write live dashboard stats to this JSON file (default: "
+                             "fuzzer/data/dashboard/<protocol>-<port>.json). Read it with "
+                             "`python -m fuzzer.dashboard.viewer <file>`.")
+    parser.add_argument("--no-dashboard", dest="dashboard", action="store_false",
+                        help="Disable the live dashboard (by default it renders in-place "
+                             "in the terminal, AFL++ style, when stdout is a TTY).")
+    parser.set_defaults(dashboard=True)
 
     args = parser.parse_args()
 
@@ -792,17 +797,32 @@ Examples:
     start_time = time.monotonic()
 
     stats_writer = None
-    if args.stats_file:
+    dashboard_inline = False
+    if args.dashboard or args.stats_file:
+        stats_path = (args.stats_file
+                      or f"fuzzer/data/dashboard/{args.protocol}-{target_port}.json")
+        # Render in-place only on a real terminal; when piped/backgrounded we just
+        # write stats.json (so an external `viewer` still works) and keep logs.
+        dashboard_inline = args.dashboard and sys.stdout.isatty()
         from fuzzer.dashboard import StatsWriter
         stats_writer = StatsWriter(
-            path=args.stats_file, mode="rl", protocol=args.protocol,
+            path=stats_path, mode="rl", protocol=args.protocol,
             target=f"{args.target_host}:{target_port}", total_execs=args.timesteps)
-        print(f"Live dashboard stats → {args.stats_file}  "
-              f"(view: python -m fuzzer.dashboard.viewer {args.stats_file})")
+        if dashboard_inline:
+            # Route logs off the terminal so the live screen stays clean; they
+            # still go to rl_fuzzer_training.log. Ctrl-C stops (model is saved).
+            _root = logging.getLogger()
+            for _h in list(_root.handlers):
+                if type(_h) is logging.StreamHandler:   # not FileHandler (a subclass)
+                    _root.removeHandler(_h)
+        else:
+            print(f"Live dashboard stats → {stats_path}  "
+                  f"(view: python -m fuzzer.dashboard.viewer {stats_path})")
 
     try:
         model = train_agent(model, total_timesteps=args.timesteps,
-                            model_path=args.model_out, stats_writer=stats_writer)
+                            model_path=args.model_out, stats_writer=stats_writer,
+                            render_inline=dashboard_inline)
 
         _print_training_summary(env, model, start_time, adapter,
                                  args.target_host, target_port)

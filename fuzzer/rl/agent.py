@@ -7,6 +7,7 @@ DicomFuzzEnv environment.
 """
 
 import os
+import sys
 import time
 import logging
 
@@ -75,7 +76,7 @@ class ProgressCallback:
     """Time-based progress callback (prints every 60s regardless of step count)."""
 
     def __init__(self, log_interval=500, total_timesteps=10000, print_every_sec=60,
-                 fuzz_env=None, stats_writer=None):
+                 fuzz_env=None, stats_writer=None, render_inline=False):
         self.log_interval = log_interval        # kept for compat, not used for printing
         self.total_timesteps = total_timesteps
         self.print_every_sec = print_every_sec
@@ -92,6 +93,10 @@ class ProgressCallback:
         # Optional live-dashboard writer (dashboard.StatsWriter). Throttles its
         # own disk writes, so calling it every step is cheap and hot-loop safe.
         self._stats_writer = stats_writer
+        # Render the dashboard in-place in this terminal (AFL++ style). Only set
+        # when stdout is a TTY and logs have been routed off the terminal.
+        self._render_inline = render_inline
+        self._last_render = 0.0
 
     def __call__(self, locals_, globals_):
         """Called after each step."""
@@ -138,6 +143,18 @@ class ProgressCallback:
                 self._stats_writer.merge(rl_snapshot(
                     model_obj, self.crashes, self.hangs,
                     self.unique_crashes, self.num_timesteps))
+                if self._render_inline:
+                    now = time.monotonic()
+                    if now - self._last_render >= 1.0:
+                        self._last_render = now
+                        from fuzzer.dashboard import viewer
+                        sys.stdout.write("\033[2J\033[H")   # clear + home
+                        sys.stdout.write(viewer._render(
+                            self._stats_writer.data, self._stats_writer.path))
+                        sys.stdout.write(
+                            f"\n{viewer.DIM}  Ctrl-C to stop (model is saved; "
+                            f"resume with --load-model){viewer.R}\n")
+                        sys.stdout.flush()
             except Exception:
                 pass   # a dashboard error must never interrupt training
 
@@ -171,7 +188,7 @@ class ProgressCallback:
 
 
 def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_fuzzer.zip",
-                log_interval=10, stats_writer=None):
+                log_interval=10, stats_writer=None, render_inline=False):
     """
     Train the agent and save the model.
 
@@ -198,6 +215,7 @@ def train_agent(model, total_timesteps=10000, model_path="fuzzer/data/models/rl_
         log_interval=progress_interval,
         total_timesteps=total_timesteps,
         stats_writer=stats_writer,
+        render_inline=render_inline,
     )
 
     interrupted = False
