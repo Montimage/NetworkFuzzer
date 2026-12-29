@@ -135,11 +135,12 @@ class FuzzerRunner:
 
         env = os.environ.copy()
         env.setdefault("PYTHONPATH", str(self.project_root))
-        lf = open(log_file, "w")
-        proc = subprocess.Popen(
-            cmd, cwd=str(self.project_root), stdin=subprocess.DEVNULL,
-            stdout=lf, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-        )
+        # Child keeps its own dup of the fd, so close our copy after spawning.
+        with open(log_file, "w") as lf:
+            proc = subprocess.Popen(
+                cmd, cwd=str(self.project_root), stdin=subprocess.DEVNULL,
+                stdout=lf, stderr=subprocess.STDOUT, env=env, start_new_session=True,
+            )
         self._jobs[job_id] = {
             "proc": proc, "stats_file": stats_file, "log_file": log_file,
             "protocol": protocol, "mode": mode, "started": time.time(),
