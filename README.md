@@ -4,9 +4,10 @@
 injecting protocol traffic into a target — in both the control and data planes,
 online or offline. It ships two complementary fuzzing engines behind one tool:
 
-- **Rule-based engine** (C) — replays a seed pcap through the target while
-  [MMT-Security](https://github.com/montimage/mmt-dpi) detection rules flag
-  protocol anomalies on the wire.
+- **Rule-based engine** (C) — an extended version of
+  [5GReplay](https://github.com/montimage/5greplay) that replays a seed pcap
+  through the target while [MMT-Security](https://github.com/montimage/mmt-dpi)
+  detection rules flag protocol anomalies on the wire.
 - **RL engine** (Python) — a reinforcement-learning fuzzer (PPO, via
   Stable-Baselines3) that learns which mutations and message sequences drive the
   target into new states, crashes and hangs.
@@ -123,12 +124,30 @@ python -m fuzzer.dashboard.viewer fuzzer/data/dashboard/<protocol>-<port>.json
 ## Target under test
 
 For 5G, `scripts/open5gs.sh` clones, builds and runs an open5GS core locally,
-with optional ASAN (memory-bug crashes) or gcov (live coverage) builds:
+with optional ASAN (memory-bug crashes) or gcov (live coverage) builds.
+
+Install a **specific version** (pass the git tag) — recommended, and required to
+reproduce version-specific bugs such as the case study below:
 
 ```bash
-sudo scripts/open5gs.sh setup v2.7.7          # build (ASAN by default)
+sudo scripts/open5gs.sh setup v2.7.7          # clone + checkout v2.7.7 + build
 sudo scripts/open5gs.sh start v2.7.7          # run all NFs
-#   add --gcov for a coverage build, --no-asan for a plain build
+```
+
+Install the **newest release** (omit the version — the script resolves the latest
+tag from GitHub automatically):
+
+```bash
+sudo scripts/open5gs.sh setup                 # build the latest open5GS release
+sudo scripts/open5gs.sh start                 # run all NFs
+```
+
+Build variants (append the flag, and use the matching version on `start`):
+
+```bash
+#   (default)     ASAN build  — memory bugs become fatal, counted crashes
+sudo scripts/open5gs.sh setup v2.7.7 --gcov   # gcov build — live line/func coverage
+sudo scripts/open5gs.sh setup v2.7.7 --no-asan # plain build — no instrumentation
 ```
 
 ## Case study: reproducing an SMF crash ([open5gs#4532](https://github.com/open5gs/open5gs/issues/4532))
@@ -137,7 +156,8 @@ NetworkFuzzer's SBI fuzzer found an **unauthenticated remote DoS in the open5GS
 SMF**: a single `POST /nsmf-pdusession/v1/sm-contexts` with an **empty `supi`**
 aborts the process at `ogs_assert(klen)` (`lib/core/ogs-hash.c:316`), because
 `strlen("") == 0` is passed as a hash-key length. Affected **v2.7.7**
-(CVSS 3.1 **8.6 High**); fixed on `main`. Full walk-through below.
+(**CVE-2026-78810** — RESERVED; CVSS 3.1 **8.6 High**); fixed on `main`. Full
+walk-through below.
 
 ### 1. Install and run the buggy version (v2.7.7)
 
