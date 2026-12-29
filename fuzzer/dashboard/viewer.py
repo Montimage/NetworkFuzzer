@@ -137,10 +137,11 @@ def main(argv):
     try:
         while True:
             blocks = [_render(_read(p), p) for p in argv]
-            sys.stdout.write("\033[2J\033[H")   # clear + home
-            sys.stdout.write(_c(f"NetworkFuzzer dashboard — {time.strftime('%H:%M:%S')}"
-                                f"  (Ctrl-C to quit)\n\n", BOLD))
-            sys.stdout.write("\n\n".join(blocks) + "\n")
+            screen = (_c(f"NetworkFuzzer dashboard — {time.strftime('%H:%M:%S')}"
+                         f"  (Ctrl-C to quit)\n\n", BOLD)
+                      + "\n\n".join(blocks) + "\n")
+            # Explicit \r\n keeps alignment even if the tty is left in raw mode.
+            sys.stdout.write("\033[2J\033[H" + screen.replace("\n", "\r\n"))
             sys.stdout.flush()
             time.sleep(interval)
     except KeyboardInterrupt:

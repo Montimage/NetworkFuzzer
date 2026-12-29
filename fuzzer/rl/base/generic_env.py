@@ -1861,9 +1861,14 @@ class GenericFuzzEnv(gym.Env):
         try:
             # The restart script manages its own log files — discard its stdout/stderr
             # here to avoid permission errors on system-owned log directories.
+            # Detach from the fuzzer's terminal: with sudoers `use_pty`, a sudo
+            # that sees our tty puts it in raw mode while the restart runs
+            # (garbling the live dashboard), and NFs started in our session
+            # would also receive the SIGINT when the user presses Ctrl-C.
             subprocess.Popen(self._restart_cmd, shell=True,
+                             stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             close_fds=True)
+                             close_fds=True, start_new_session=True)
         except Exception as e:
             logger.error("Restart command failed: %s", e)
             return

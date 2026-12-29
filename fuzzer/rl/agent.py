@@ -148,12 +148,13 @@ class ProgressCallback:
                     if now - self._last_render >= 1.0:
                         self._last_render = now
                         from fuzzer.dashboard import viewer
-                        sys.stdout.write("\033[2J\033[H")   # clear + home
-                        sys.stdout.write(viewer._render(
-                            self._stats_writer.data, self._stats_writer.path))
-                        sys.stdout.write(
-                            f"\n{viewer.DIM}  Ctrl-C to stop (model is saved; "
-                            f"resume with --load-model){viewer.R}\n")
+                        screen = (viewer._render(self._stats_writer.data,
+                                                 self._stats_writer.path)
+                                  + f"\n{viewer.DIM}  Ctrl-C to stop (model is saved; "
+                                    f"resume with --load-model){viewer.R}\n")
+                        # Explicit \r\n: stays aligned even if a child process
+                        # leaves the tty in raw mode (no ONLCR translation).
+                        sys.stdout.write("\033[2J\033[H" + screen.replace("\n", "\r\n"))
                         sys.stdout.flush()
             except Exception:
                 pass   # a dashboard error must never interrupt training

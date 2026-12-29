@@ -1819,7 +1819,8 @@ class NfMonitor:
                 return True
             except PermissionError:
                 r = subprocess.run(['sudo', '-n', 'kill', '-USR2', pid],
-                                   capture_output=True, timeout=5)
+                                   stdin=subprocess.DEVNULL, capture_output=True,
+                                   timeout=5, start_new_session=True)  # keep sudo off our tty
                 return r.returncode == 0
         except Exception:
             return False
