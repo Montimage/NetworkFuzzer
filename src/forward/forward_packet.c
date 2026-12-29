@@ -476,7 +476,7 @@ static int find_and_replace_assoc_subitem(uint8_t *data, int data_size,
  */
 uint32_t update_dicom_data( u_char *data, uint32_t data_size, const ipacket_t *ipacket, uint32_t proto_id, uint32_t att_id, uint32_t new_val){
 	uint32_t ret = 0;
-	debug("DICOM: update the value of attribute %d, new value : %u (%x)",att_id, new_val, new_val);
+	DEBUG("DICOM: update the value of attribute %d, new value : %u (%x)", att_id, new_val, new_val);
 	if( proto_id != 701 )
 		return ret;
 	int index = get_protocol_index_by_id( ipacket, 701 );
