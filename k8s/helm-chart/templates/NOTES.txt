@@ -1,0 +1,31 @@
+NetworkFuzzer deployed.
+
+  Protocol : {{ .Values.networkfuzzer.config.protocol }}
+  Engine   : {{ .Values.networkfuzzer.config.algo }}   (rl | rule | idle)
+  Target   : {{ .Values.networkfuzzer.config.targetHost }}:{{ .Values.networkfuzzer.config.targetPort | default "(protocol default)" }}
+
+Check the pod:
+  kubectl get pods -l app=networkfuzzer
+  kubectl logs -l app=networkfuzzer -f
+
+{{- if eq .Values.networkfuzzer.config.algo "idle" }}
+
+Engine is 'idle' — exec in and run a fuzzing command by hand, e.g.:
+  kubectl exec -it deploy/networkfuzzer -- bash
+  # RL:
+  python3 fuzzer/rl/train_protocol.py --protocol {{ .Values.networkfuzzer.config.protocol }} \
+      --target-host <host> --timesteps 50000
+  # Rule-based:
+  python3 -m fuzzer.dashboard.rule_run --pcap <seed.pcap> --target <host:port> \
+      --protocol {{ .Values.networkfuzzer.config.protocol }}
+{{- end }}
+{{- if eq .Values.networkfuzzer.config.algo "rule" }}
+{{- if not .Values.networkfuzzer.config.seedPcap }}
+
+WARNING: algo is 'rule' but config.seedPcap is empty — the container will exit
+with an error. Set networkfuzzer.config.seedPcap to a seed pcap path.
+{{- end }}
+{{- end }}
+
+Crash/hang corpora and dashboard stats persist under the PVC at
+/opt/mmt/networkfuzzer/fuzzer/data.

@@ -108,7 +108,7 @@ Examples:
 
     # Fuzzing mode
     parser.add_argument("--mode", type=str, default="hybrid",
-                        choices=["semantic", "aggressive", "state", "hybrid"],
+                        choices=["semantic", "aggressive", "state", "session", "hybrid"],
                         help="Fuzzing mode (default: hybrid)")
 
     # Training parameters

@@ -77,6 +77,129 @@ PDV_FLAGS_VALUES = [0x00, 0x01, 0x02, 0x03, 0x04, 0x80, 0xFF]
 MAX_PDU_LENGTH_VALUES = [16384, 32768, 65536, 0, 1, 100, 0x7FFFFFFF, 0xFFFFFFFF]
 
 
+# ---------------------------------------------------------------------------
+# `session` mode: byte-level, DICOM-structure-aware mutation of a PDATA PDU sent
+# inside a VALID association (ported from the legacy DicomSessionEnv). 14 ops ×
+# curated structure offsets reach the DIMSE command parser. Structure-focused:
+# only the fixed-offset PDATA hotspots are targeted (bounded action space).
+# ---------------------------------------------------------------------------
+SESSION_MUT_NAMES = [
+    "flip", "replace", "increment", "zero", "max",      # 0-4  basic
+    "decrement", "boundary",                             # 5-6  DICOM-aware
+    "length_zero", "length_max", "length_off1", "length_off_neg",  # 7-10 length
+    "null_inject", "swap", "repeat",                     # 11-13
+]
+# (name, start_offset) of the fixed-offset PDATA structure hotspots.
+SESSION_TARGETS = [
+    ("pdu_length", 2), ("pdv_length", 6), ("context_id", 10),
+    ("msg_control", 11), ("cmd_group_len", 16), ("affected_sop_len", 24),
+]
+# 4-byte length fields: (start, end). PDU/PDV lengths are big-endian; the DIMSE
+# fields (offset >= 12) are little-endian.
+SESSION_LENGTH_FIELDS = [(2, 6), (6, 10), (16, 20), (24, 28)]
+SESSION_BOUNDARY_VALUES = [0x00, 0x01, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF,
+                           0x20, 0x09, 0x0A, 0x0D, 0x2F, 0x3A, 0x40, 0x5B, 0x60, 0x7B]
+
+
+def _session_length_field(offset):
+    """Return (start, end) if offset begins a 4-byte length field, else None."""
+    for start, end in SESSION_LENGTH_FIELDS:
+        if offset == start:
+            return start, end
+    return None
+
+
+def _apply_byte_mutation(buf, offset, mut):
+    """Apply mutation op `mut` (index into SESSION_MUT_NAMES) to bytearray `buf`
+    at `offset`, in place. Mirrors DicomSessionEnv._apply_mutation."""
+    if offset >= len(buf):
+        return
+    orig = buf[offset]
+    lf = _session_length_field(offset)
+    if mut == 0:      # flip
+        buf[offset] = orig ^ (1 << random.randint(0, 7))
+    elif mut == 1:    # replace
+        buf[offset] = random.randint(0, 255)
+    elif mut == 2:    # increment
+        buf[offset] = (orig + 1) % 256
+    elif mut == 3:    # zero
+        buf[offset] = 0x00
+    elif mut == 4:    # max
+        buf[offset] = 0xFF
+    elif mut == 5:    # decrement
+        buf[offset] = (orig - 1) % 256
+    elif mut == 6:    # boundary
+        buf[offset] = random.choice(SESSION_BOUNDARY_VALUES)
+    elif mut in (7, 8):  # length_zero / length_max
+        fill = 0x00 if mut == 7 else 0xFF
+        if lf:
+            for i in range(lf[0], min(lf[1], len(buf))):
+                buf[i] = fill
+        else:
+            buf[offset] = fill
+    elif mut in (9, 10):  # length_off1 / length_off_neg
+        if lf and lf[1] <= len(buf):
+            start, end = lf
+            is_dimse = offset >= 12
+            fmt = '<I' if is_dimse else '>I'
+            val = struct.unpack(fmt, bytes(buf[start:end]))[0]
+            val = min(val + 1, 0xFFFFFFFF) if mut == 9 else max(val - 1, 0)
+            buf[start:end] = struct.pack(fmt, val)
+        else:
+            buf[offset] = (orig + 1) % 256 if mut == 9 else (orig - 1) % 256
+    elif mut == 11:   # null_inject
+        buf[offset] = 0x00
+    elif mut == 12:   # swap with next byte
+        if offset + 1 < len(buf):
+            buf[offset], buf[offset + 1] = buf[offset + 1], orig
+    elif mut == 13:   # repeat byte
+        for i in range(random.randint(2, 4)):
+            if offset + i < len(buf):
+                buf[offset + i] = orig
+
+
+# ---------------------------------------------------------------------------
+# Fuzzing dictionaries: curated value pools (AE titles, UIDs, patient names,
+# CVE payloads) kept as editable .txt data next to the adapter and loaded at
+# runtime relative to __file__. Each maps to one or more payload targets; a
+# payload action picks random.choice from the pool (same pattern as
+# GENERIC_PAYLOADS), so the action space stays small.
+# ---------------------------------------------------------------------------
+_DICT_DIR = os.path.join(os.path.dirname(__file__), "dictionaries")
+_DICT_CACHE: Dict[str, List[bytes]] = {}
+
+# payload target name -> dictionary file stems feeding it
+TARGET_DICTS = {
+    "called_ae":        ["ae_titles", "exploit_ae_titles"],
+    "calling_ae":       ["ae_titles", "exploit_ae_titles"],
+    "abstract_syntax":  ["abstract_syntaxes", "sop_class_uids", "exploit_sop_uids"],
+    "transfer_syntax":  ["transfer_syntaxes"],
+    "patient_name":     ["patient_names", "cfind_patient_wildcards"],
+    "worklist_patient": ["patient_names", "cfind_patient_wildcards"],
+    "sop_instance_uid": ["sop_class_uids", "exploit_sop_uids"],
+    "study_uid":        ["study_instance_uids"],
+}
+
+
+def _load_dict(name: str) -> List[bytes]:
+    """Load dictionaries/<name>.txt as a list of byte values (one per line,
+    skipping blanks and '#' comments). Cached; missing file -> []."""
+    if name in _DICT_CACHE:
+        return _DICT_CACHE[name]
+    vals: List[bytes] = []
+    try:
+        with open(os.path.join(_DICT_DIR, f"{name}.txt"), encoding="utf-8") as f:
+            for line in f:
+                s = line.rstrip("\n")
+                if not s.strip() or s.lstrip().startswith("#"):
+                    continue
+                vals.append(s.encode("latin-1", "replace"))
+    except OSError:
+        pass
+    _DICT_CACHE[name] = vals
+    return vals
+
+
 @register_protocol("dicom")
 class DicomAdapter(ProtocolAdapter):
     """DICOM protocol adapter for RL fuzzing."""
@@ -257,8 +380,12 @@ class DicomAdapter(ProtocolAdapter):
             called = called.encode()
         if isinstance(calling, str):
             calling = calling.encode()
-        called = called.ljust(16)[:16]
-        calling = calling.ljust(16)[:16]
+        # Pad short AE titles to the 16-byte field; do NOT truncate oversized
+        # ones — sending >16 bytes is a deliberate fuzz case (CVE-2015-8979).
+        # The PDU length field below is computed from the actual bytes, so an
+        # oversized title yields a structurally-consistent (but malformed) PDU.
+        called = called.ljust(16)
+        calling = calling.ljust(16)
 
         # Protocol version
         proto_ver = 1
@@ -435,7 +562,7 @@ class DicomAdapter(ProtocolAdapter):
         dest_ae = payloads.get("called_ae", self.called_ae)
         if isinstance(dest_ae, str):
             dest_ae = dest_ae.encode()
-        dest_ae = dest_ae.ljust(16)[:16]
+        dest_ae = dest_ae.ljust(16)   # no truncation: allow oversized dest AE for fuzzing
         elem_0600 = struct.pack('<HH I', 0x0000, 0x0600, len(dest_ae)) + dest_ae  # Move Destination
 
         command_set = self._build_dimse_command(sop_class, 0x0021, msg_id, 0x0102,
@@ -535,8 +662,12 @@ class DicomAdapter(ProtocolAdapter):
             called = called.encode()
         if isinstance(calling, str):
             calling = calling.encode()
-        called = called.ljust(16)[:16]
-        calling = calling.ljust(16)[:16]
+        # Pad short AE titles to the 16-byte field; do NOT truncate oversized
+        # ones — sending >16 bytes is a deliberate fuzz case (CVE-2015-8979).
+        # The PDU length field below is computed from the actual bytes, so an
+        # oversized title yields a structurally-consistent (but malformed) PDU.
+        called = called.ljust(16)
+        calling = calling.ljust(16)
 
         app_ctx_uid = b'1.2.840.10008.3.1.1.1'
         app_ctx = struct.pack('>BBH', 0x10, 0, len(app_ctx_uid)) + app_ctx_uid
@@ -634,7 +765,7 @@ class DicomAdapter(ProtocolAdapter):
         dest_ae = payloads.get("called_ae", self.called_ae)
         if isinstance(dest_ae, str):
             dest_ae = dest_ae.encode()
-        dest_ae = dest_ae.ljust(16)[:16]
+        dest_ae = dest_ae.ljust(16)   # no truncation: allow oversized dest AE for fuzzing
         elem_0600 = struct.pack('<HH I', 0x0000, 0x0600, len(dest_ae)) + dest_ae
 
         command_set = self._build_dimse_command(sop_class, 0x0021, msg_id, 0x0102,
@@ -1146,6 +1277,12 @@ class DicomAdapter(ProtocolAdapter):
                 for payload_type in GENERIC_PAYLOADS:
                     actions.append(("payload", {"target": target.name,
                                                 "payload_type": payload_type}))
+                # Curated DICOM dictionary values for this target (one action per
+                # non-empty dictionary; a value is random.choice'd at execution).
+                for dname in TARGET_DICTS.get(target.name, []):
+                    if _load_dict(dname):
+                        actions.append(("payload", {"target": target.name,
+                                                    "dict": dname}))
 
         if mode == "hybrid" and semantic_fields and state_transitions:
             invalid_states = [t for t in state_transitions if not t.is_valid]
@@ -1156,6 +1293,13 @@ class DicomAdapter(ProtocolAdapter):
                                                   "sequence": st.name,
                                                   "messages": st.message_sequence,
                                                   "flood": st.flood}))
+
+        if mode == "session":
+            # Byte-level structure-aware PDATA mutation inside a valid association.
+            for name, offset in SESSION_TARGETS:
+                for mut, mut_name in enumerate(SESSION_MUT_NAMES):
+                    actions.append(("session", {"name": name, "offset": offset,
+                                                "mut": mut, "mut_name": mut_name}))
         return actions
 
     def novelty_snapshot(self) -> Dict[str, Any]:
@@ -1204,50 +1348,70 @@ class DicomAdapter(ProtocolAdapter):
             env.current_fields[action_params["field"]] = action_params["value"]
             info["mutation"] = f"{action_params['field']}={action_params['value']}"
         elif action_type == "payload":
-            payload_type = action_params["payload_type"]
             target = action_params["target"]
-            env.current_payloads[target] = random.choice(GENERIC_PAYLOADS[payload_type])
-            info["payload"] = f"{payload_type}->{target}"
+            if "dict" in action_params:
+                dname = action_params["dict"]
+                pool = _load_dict(dname)
+                if pool:
+                    env.current_payloads[target] = random.choice(pool)
+                info["payload"] = f"dict:{dname}->{target}"
+            else:
+                payload_type = action_params["payload_type"]
+                env.current_payloads[target] = random.choice(GENERIC_PAYLOADS[payload_type])
+                info["payload"] = f"{payload_type}->{target}"
         elif action_type == "combo":
             env.current_fields[action_params["field"]] = action_params["value"]
             info["mutation"] = f"{action_params['field']}={action_params['value']}"
 
-        # Determine the message sequence
-        flood_mode = False
-        if action_type in ("state", "combo"):
-            messages = action_params.get("messages", self.get_message_types()[:1])
-            info["sequence"] = action_params.get("sequence", "default")
-            flood_mode = action_params.get("flood", False)
-        elif action_type == "payload":
-            # Route dataset-level payloads (patient_name, sop_instance_uid) into
-            # the DIMSE command that actually carries them (C-FIND / C-STORE).
-            target = action_params["target"]
-            preferred_seq = None
-            for pt in self.get_payload_targets():
-                if pt.name == target and getattr(pt, "preferred_sequence", None):
-                    preferred_seq = pt.preferred_sequence
-                    break
-            messages = None
-            if preferred_seq:
-                for t in self.get_state_transitions():
-                    if t.name == preferred_seq:
-                        messages = t.message_sequence
-                        flood_mode = t.flood
-                        info["sequence"] = t.name
-                        break
-                else:
-                    preferred_seq = None
-            if not preferred_seq:
-                valid = [t for t in self.get_state_transitions() if t.is_valid]
-                messages = min(valid, key=lambda t: len(t.message_sequence)).message_sequence
+        if action_type == "session":
+            # Byte-level structure-aware mutation of a valid PDATA, sent inside a
+            # valid association so the mutated PDU reaches the DIMSE command parser.
+            p = action_params
+            info["mutation"] = f"{p['name']}:{p['mut_name']}"
+            info["sequence"] = "session"
+            assoc = self.build_message("assoc_rq", env.current_fields, {})
+            seed = bytearray(self.build_message("pdata_valid", env.current_fields, {}))
+            _apply_byte_mutation(seed, p["offset"], p["mut"])
+            reward, exec_info = self._send_sequence(
+                env, ["assoc_rq", "pdata"], action_type="session",
+                prebuilt=[("assoc_rq", assoc), ("pdata", bytes(seed))])
         else:
-            # Default: shortest valid sequence (avoids release_rq false timeouts).
-            valid = [t for t in self.get_state_transitions() if t.is_valid]
-            messages = (min(valid, key=lambda t: len(t.message_sequence)).message_sequence
-                        if valid else self.get_message_types()[:1])
+            # Determine the message sequence
+            flood_mode = False
+            if action_type in ("state", "combo"):
+                messages = action_params.get("messages", self.get_message_types()[:1])
+                info["sequence"] = action_params.get("sequence", "default")
+                flood_mode = action_params.get("flood", False)
+            elif action_type == "payload":
+                # Route dataset-level payloads (patient_name, sop_instance_uid) into
+                # the DIMSE command that actually carries them (C-FIND / C-STORE).
+                target = action_params["target"]
+                preferred_seq = None
+                for pt in self.get_payload_targets():
+                    if pt.name == target and getattr(pt, "preferred_sequence", None):
+                        preferred_seq = pt.preferred_sequence
+                        break
+                messages = None
+                if preferred_seq:
+                    for t in self.get_state_transitions():
+                        if t.name == preferred_seq:
+                            messages = t.message_sequence
+                            flood_mode = t.flood
+                            info["sequence"] = t.name
+                            break
+                    else:
+                        preferred_seq = None
+                if not preferred_seq:
+                    valid = [t for t in self.get_state_transitions() if t.is_valid]
+                    messages = min(valid, key=lambda t: len(t.message_sequence)).message_sequence
+            else:
+                # Default: shortest valid sequence (avoids release_rq false timeouts).
+                valid = [t for t in self.get_state_transitions() if t.is_valid]
+                messages = (min(valid, key=lambda t: len(t.message_sequence)).message_sequence
+                            if valid else self.get_message_types()[:1])
 
-        reward, exec_info = self._send_sequence(env, messages, flood_mode=flood_mode,
-                                                action_type=action_type)
+            reward, exec_info = self._send_sequence(env, messages, flood_mode=flood_mode,
+                                                    action_type=action_type)
         info.update(exec_info)
 
         # Corpus saving (one entry per novel semantic hang bucket; every crash).
@@ -1263,8 +1427,14 @@ class DicomAdapter(ProtocolAdapter):
 
     def _send_sequence(self, env, message_types: List[str],
                        flood_mode: bool = False,
-                       action_type: str = "unknown") -> Tuple[float, Dict[str, Any]]:
-        """Send a DICOM PDU sequence on one association; classify hang vs busy."""
+                       action_type: str = "unknown",
+                       prebuilt: Optional[List[Tuple[str, bytes]]] = None
+                       ) -> Tuple[float, Dict[str, Any]]:
+        """Send a DICOM PDU sequence on one association; classify hang vs busy.
+
+        prebuilt: optional list of (label, raw_bytes) PDUs to send verbatim instead
+        of building each from env fields (used by `session` mode, which sends a
+        pre-mutated PDATA)."""
         info = {"responses": [], "response": "none", "crash": False,
                 "hang": False, "response_time_ms": 0}
         total_reward = 0.0
@@ -1282,14 +1452,19 @@ class DicomAdapter(ProtocolAdapter):
             sock.settimeout(5.0)
             sock.connect((env.target_host, env.target_port))
 
-            n_msgs = len(message_types)
-            for i, msg_type in enumerate(message_types):
+            seq = prebuilt if prebuilt is not None else message_types
+            n_msgs = len(seq)
+            for i, item in enumerate(seq):
                 is_last = (i == n_msgs - 1)
-                message = self.build_message(
-                    message_type=msg_type,
-                    fields=env.current_fields,
-                    payloads={k: v for k, v in env.current_payloads.items() if v is not None},
-                )
+                if prebuilt is not None:
+                    msg_type, message = item
+                else:
+                    msg_type = item
+                    message = self.build_message(
+                        message_type=msg_type,
+                        fields=env.current_fields,
+                        payloads={k: v for k, v in env.current_payloads.items() if v is not None},
+                    )
                 sent_pdus.append((msg_type, message))
                 t_start = time.monotonic()
 

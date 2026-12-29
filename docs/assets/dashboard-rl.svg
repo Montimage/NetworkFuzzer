@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="638" height="450" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="14">
+<rect width="638" height="450" rx="8" fill="#1d1f21"/>
+<text x="16" y="30" xml:space="preserve">
+<tspan fill="#c5c8c6" font-weight="bold">NetworkFuzzer dashboard</tspan>
+</text>
+<text x="16" y="49" xml:space="preserve">
+</text>
+<text x="16" y="68" xml:space="preserve">
+<tspan fill="#c5c8c6" font-weight="bold">dicom-20261229-132253</tspan>
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#8abeb7">rl</tspan>
+<tspan fill="#c5c8c6">  dicom  → 127.0.0.1:4242  [</tspan>
+<tspan fill="#b5bd68">running</tspan>
+<tspan fill="#c5c8c6">]</tspan>
+</text>
+<text x="16" y="87" xml:space="preserve">
+<tspan fill="#727072">────────────────────────────────────────────────────────────────────────</tspan>
+</text>
+<text x="16" y="106" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">run time            </tspan>
+<tspan fill="#c5c8c6"> 0:01:32</tspan>
+</text>
+<text x="16" y="125" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">execs               </tspan>
+<tspan fill="#c5c8c6"> </tspan>
+<tspan fill="#b5bd68">37  (0.3/s)</tspan>
+</text>
+<text x="16" y="144" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">                    </tspan>
+<tspan fill="#c5c8c6"> [######----------------------] 24.7%</tspan>
+</text>
+<text x="16" y="163" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">crashes             </tspan>
+<tspan fill="#c5c8c6"> </tspan>
+<tspan fill="#727072">0 (0 unique)  last: </tspan>
+<tspan fill="#727072">never</tspan>
+</text>
+<text x="16" y="182" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">hangs               </tspan>
+<tspan fill="#c5c8c6"> 6 (0 unique)</tspan>
+</text>
+<text x="16" y="201" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">corpus              </tspan>
+<tspan fill="#c5c8c6"> 6 saved, 0 dup-skipped</tspan>
+</text>
+<text x="16" y="220" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">target              </tspan>
+<tspan fill="#c5c8c6"> </tspan>
+<tspan fill="#b5bd68">up  restarts=0</tspan>
+</text>
+<text x="16" y="239" xml:space="preserve">
+<tspan fill="#727072">  ── RL ──────────────────────────────────────</tspan>
+</text>
+<text x="16" y="258" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">reward (mean ep)    </tspan>
+<tspan fill="#c5c8c6"> 13.26</tspan>
+</text>
+<text x="16" y="277" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">novel states/traj   </tspan>
+<tspan fill="#c5c8c6"> </tspan>
+<tspan fill="#8abeb7">6 / 0</tspan>
+</text>
+<text x="16" y="296" xml:space="preserve">
+<tspan fill="#c5c8c6">  </tspan>
+<tspan fill="#6c7079">exploit fraction    </tspan>
+<tspan fill="#c5c8c6"> [----------------]  0.0%</tspan>
+</text>
+<text x="16" y="315" xml:space="preserve">
+<tspan fill="#c5c8c6">    </tspan>
+<tspan fill="#6c7079">state:multi_ctx_full              </tspan>
+<tspan fill="#c5c8c6"> avg=2.62  n=1     cr=0</tspan>
+</text>
+<text x="16" y="334" xml:space="preserve">
+<tspan fill="#c5c8c6">    </tspan>
+<tspan fill="#6c7079">state:echo_study_find             </tspan>
+<tspan fill="#c5c8c6"> avg=0.89  n=1     cr=0</tspan>
+</text>
+<text x="16" y="353" xml:space="preserve">
+<tspan fill="#c5c8c6">    </tspan>
+<tspan fill="#6c7079">state:partial_store_then_find     </tspan>
+<tspan fill="#c5c8c6"> avg=0.81  n=1     cr=0</tspan>
+</text>
+<text x="16" y="372" xml:space="preserve">
+<tspan fill="#c5c8c6">    </tspan>
+<tspan fill="#6c7079">state:multi_ctx_store_find        </tspan>
+<tspan fill="#c5c8c6"> avg=0.73  n=1     cr=0</tspan>
+</text>
+<text x="16" y="391" xml:space="preserve">
+<tspan fill="#c5c8c6">    </tspan>
+<tspan fill="#6c7079">combo:message_id                  </tspan>
+<tspan fill="#c5c8c6"> avg=0.58  n=3     cr=0</tspan>
+</text>
+<text x="16" y="410" xml:space="preserve">
+<tspan fill="#727072">────────────────────────────────────────────────────────────────────────</tspan>
+</text>
+<text x="16" y="429" xml:space="preserve">
+<tspan fill="#6c7079">  Ctrl-C to stop (model is saved; resume with --load-model)</tspan>
+</text>
+</svg>

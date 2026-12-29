@@ -1,0 +1,71 @@
+# Default values for the NetworkFuzzer chart.
+# One deployment serves every supported protocol; set networkfuzzer.config.protocol.
+
+networkfuzzer:
+  enabled: true
+  replicaCount: 1
+
+  image:
+    repository: ghcr.io/montimage/networkfuzzer
+    tag: latest
+    pullPolicy: IfNotPresent
+
+  # ---- Fuzzing configuration (surfaced to the container as env vars) ----------
+  config:
+    # Which protocol to fuzz. One of:
+    #   dicom | sbi | ngap | ngap_nas | pfcp | gtpu | ella_api
+    protocol: dicom
+
+    # Fuzzing engine:
+    #   rl    — RL fuzzer (fuzzer/rl/train_protocol.py)
+    #   rule  — rule-based replay engine (needs config.seedPcap)
+    #   idle  — just keep the pod up; `kubectl exec` in and run commands by hand
+    algo: idle
+
+    # Target under test. Leave targetPort empty to use the protocol's default
+    # (dicom 4242, sbi 7777, ngap 38412, pfcp 8805, gtpu 2152, ella_api 5002).
+    targetHost: "127.0.0.1"
+    targetPort: ""
+
+    core: open5gs        # open5gs | free5gc  (5G protocols only)
+
+    # -- RL knobs (algo: rl) --
+    fuzzMode: hybrid      # semantic | aggressive | state | hybrid
+    fuzzTimesteps: "50000"
+    fuzzScenario: ""      # optional --scenario filter
+    fuzzApi: ""           # optional --api prefix filter
+
+    # -- DICOM only --
+    calledAe: ORTHANC
+    callingAe: FUZZER
+
+    # -- Rule-based knobs (algo: rule) --
+    seedPcap: ""          # REQUIRED for algo: rule — path to a seed pcap in the image/PVC
+    nic: lo               # forward.output-nic (lo for in-cluster/loopback targets)
+
+    extraArgs: ""         # appended verbatim to the fuzzer command (escape hatch)
+
+  # Persistent volume for crash/hang corpora + dashboard stats (fuzzer/data).
+  storage:
+    size: 2Gi
+    storageClass: ""      # "" = cluster default
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+# Packet injection (rule-based replay) needs raw sockets.
+securityContext:
+  capabilities:
+    add:
+      - NET_ADMIN
+      - NET_RAW
+
+# Pin to a specific node (e.g. the one co-located with the target NF).
+nodeSelector:
+  enabled: false
+  hostname: ""

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="279" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="14">
+<rect width="932" height="279" rx="8" fill="#1d1f21"/>
+<text x="16" y="30" xml:space="preserve">
+<tspan fill="#6c7079">$ curl --http2-prior-knowledge -X POST \</tspan>
+</text>
+<text x="16" y="49" xml:space="preserve">
+<tspan fill="#6c7079">    http://127.0.0.4:7777/nsmf-pdusession/v1/sm-contexts -d &#x27;{&quot;supi&quot;:&quot;&quot;, ...}&#x27;</tspan>
+</text>
+<text x="16" y="68" xml:space="preserve">
+</text>
+<text x="16" y="87" xml:space="preserve">
+<tspan fill="#6c7079"># open5GS SMF log (v2.7.7):</tspan>
+</text>
+<text x="16" y="106" xml:space="preserve">
+<tspan fill="#b5bd68">12/29 14:23:18.513</tspan>
+<tspan fill="#c5c8c6">: [</tspan>
+<tspan fill="#f0c674">core</tspan>
+<tspan fill="#c5c8c6">] </tspan>
+<tspan fill="#cc6666">FATAL</tspan>
+<tspan fill="#c5c8c6">: ogs_hash_get_debug: Assertion `klen&#x27; failed. (../lib/core/ogs-hash.c:316)</tspan>
+</text>
+<text x="16" y="125" xml:space="preserve">
+<tspan fill="#b5bd68">12/29 14:23:18.562</tspan>
+<tspan fill="#c5c8c6">: [</tspan>
+<tspan fill="#f0c674">core</tspan>
+<tspan fill="#c5c8c6">] </tspan>
+<tspan fill="#cc6666">FATAL</tspan>
+<tspan fill="#c5c8c6">: backtrace() returned 10 addresses (../lib/core/ogs-abort.c:37)</tspan>
+</text>
+<text x="16" y="144" xml:space="preserve">
+<tspan fill="#6c7079">    libogscore.so.2(ogs_hash_get_debug+0x183)</tspan>
+</text>
+<text x="16" y="163" xml:space="preserve">
+<tspan fill="#6c7079">    open5gs-smfd(+0xfaeab)   &lt;- smf_sess_add_by_sm_context()</tspan>
+</text>
+<text x="16" y="182" xml:space="preserve">
+<tspan fill="#6c7079">    open5gs-smfd(+0x102068)  &lt;- sm-context create handler</tspan>
+</text>
+<text x="16" y="201" xml:space="preserve">
+<tspan fill="#6c7079">    libogscore.so.2(ogs_fsm_dispatch+0x1ad)</tspan>
+</text>
+<text x="16" y="220" xml:space="preserve">
+<tspan fill="#b5bd68">12/29 14:23:23.597</tspan>
+<tspan fill="#c5c8c6">: [</tspan>
+<tspan fill="#f0c674">thread</tspan>
+<tspan fill="#c5c8c6">] </tspan>
+<tspan fill="#cc6666">FATAL</tspan>
+<tspan fill="#c5c8c6">: thread still running after 3 seconds (../lib/core/ogs-thread.c:129)</tspan>
+</text>
+<text x="16" y="239" xml:space="preserve">
+</text>
+<text x="16" y="258" xml:space="preserve">
+<tspan fill="#cc6666">&gt;&gt; SMF aborted — SBI port 127.0.0.4:7777 no longer served (DoS).</tspan>
+</text>
+</svg>
