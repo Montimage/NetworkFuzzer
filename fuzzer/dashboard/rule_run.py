@@ -121,6 +121,16 @@ def main():
     bugs_csv = os.path.join(a.run_dir, "bugs.csv")
     cov_csv = os.path.join(a.run_dir, "coverage_ts.csv")
     open(log_path, "w").close()   # fresh log so counts start at 0
+    # Start the run-dir clean: rule_run spawns its OWN replay (which produces no
+    # bugs.csv/coverage_ts.csv), so any such files are stale from a previous run
+    # or a compare-harness dir — remove them to avoid reporting phantom crashes/
+    # coverage. (Bare replay has no crash detection or coverage; those need the
+    # compare harness.)
+    for _stale in ("bugs.csv", "coverage_ts.csv"):
+        try:
+            os.remove(os.path.join(a.run_dir, _stale))
+        except OSError:
+            pass
     stats_file = a.stats_file or os.path.join(a.run_dir, "stats.json")
 
     cmd = _build_cmd(a, host, port)
